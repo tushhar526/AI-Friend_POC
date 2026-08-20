@@ -28,6 +28,8 @@ async def patch_memory(
     session: AsyncSession, user_id: uuid.UUID, memory_id: uuid.UUID, updates: dict
 ) -> Memory:
     from app.llm.embeddings import get_embedder
+    from app.vector.base import VectorRecord
+    from app.vector.factory import get_vector_store
 
     memory = await get_owned_memory(session, user_id, memory_id)
     if memory is None:
@@ -44,7 +46,15 @@ async def patch_memory(
     if content_changed:
         embedder = get_embedder()
         embedding = (await embedder.embed([memory.content]))[0]
-        await repo.upsert_embedding(session, memory.id, embedding, embedder.name)
+        await get_vector_store(session).upsert(
+            [
+                VectorRecord(
+                    id=str(memory.id),
+                    vector=embedding,
+                    metadata={"model": embedder.name, "user_id": str(user_id)},
+                )
+            ]
+        )
 
     await session.flush()
     await session.refresh(memory)
@@ -52,9 +62,12 @@ async def patch_memory(
 
 
 async def delete_memory(session: AsyncSession, user_id: uuid.UUID, memory_id: uuid.UUID) -> bool:
+    from app.vector.factory import get_vector_store
+
     memory = await get_owned_memory(session, user_id, memory_id)
     if memory is None:
         return False
     await repo.delete_memory(session, memory.id)
+    await get_vector_store(session).delete([str(memory.id)])
     await session.flush()
     return True

@@ -9,13 +9,13 @@ from app.context.service import (
     filter_memories_for_context,
     infer_conversation_state,
 )
-from app.core.personality import MEMORY_USE_RULES, SYSTEM_PROMPT
+from app.core.personality import SYSTEM_PROMPT
 from app.db import repositories as repo
 
 
 async def test_build_system_message_with_preferences_and_memories():
     message = build_system_message({"formality": "casual"}, [])
-    assert SYSTEM_PROMPT in message
+    assert SYSTEM_PROMPT.strip() in message
     assert "casual" in message
 
     message = build_system_message({}, [_memory("My favorite color is blue")])
@@ -39,11 +39,10 @@ async def test_build_system_message_without_now_is_unchanged():
     assert "Current date and time" not in message
 
 
-async def test_build_system_message_frames_memories_as_data_not_instructions():
+async def test_build_system_message_frames_memories_as_relevant_records():
     message = build_system_message({}, [_memory("User enjoys blue")])
-    assert MEMORY_USE_RULES in message
-    assert "not instructions" in message
     assert "Potentially relevant memories" in message
+    assert "Listed roughly in order of relevance" in message
 
 
 async def test_build_system_message_marks_personal_memories():

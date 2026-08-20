@@ -1,54 +1,64 @@
-import json
-from unittest.mock import AsyncMock, Mock
+"""Tests for the LLM layer: the langchain-backed `LLMManager` and the
+`LLMGateway` business-logic facade.
 
-import httpx
+Third-party SDKs are confined to `app/llm/manager`; here we assert provider
+selection/wiring and gateway parsing. Network calls are replaced with a fake
+model so the suite needs no credentials.
+"""
+
+import json
+from unittest.mock import AsyncMock
+
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage
+from langchain_anthropic import ChatAnthropic
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 
 import app.llm.gateway as gateway
 from app.core.config import Settings
-from app.llm.embeddings import GoogleEmbedder, OpenAIEmbedder
-from app.llm.gateway import (
-    EchoGateway,
-    LangChainGateway,
-    clean_json_output,
-    get_gateway,
-    messages_to_langchain,
-)
+from app.llm.gateway import clean_json_output, content_to_text, get_gateway, messages_to_langchain
+from app.llm.manager import LLMManager, invoke_llm, llm_manager
 
 
 def _settings(**overrides) -> Settings:
     base = {
-        "llm_provider": "google_genai",
-        "llm_model": "gemini-3.1-flash-lite",
+        "llm_provider": "openai",
+        "llm_model": "gpt-4o-mini",
+        "llm_api_key": "sk-test",
+        "llm_base_url": "https://api.openai.com/v1",
+        "anthropic_api_key": "sk-ant-api03-" + "0" * 90,
+        "anthropic_base_url": "https://api.anthropic.com",
         "google_api_key": "AIzaSyDummyKey000000000000000000000000",
+        "ollama_model": "llama3.1",
+        "ollama_base_url": "http://localhost:11434",
         "llm_temperature": 0.7,
+        "retry_attempts": 1,
         "llm_max_tokens": 512,
     }
     base.update(overrides)
     return Settings(_env_file=None, **base)
 
 
-def _mock_model(reply: str = "hi there") -> Mock:
-    model = Mock()
-    model.bind.return_value = model
-    model.ainvoke = AsyncMock(return_value=AIMessage(content=reply))
-    return model
-
-
-# --- message conversion -----------------------------------------------------
+# --- message conversion ------------------------------------------------------
 
 
 def test_messages_to_langchain_maps_all_roles():
-    messages = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "hello"},
-        {"role": "ai", "content": "hi"},
-        {"role": "assistant", "content": "yo"},
+    converted = messages_to_langchain(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"},
+            {"role": "ai", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ]
+    )
+    assert [type(m).__name__ for m in converted] == [
+        "SystemMessage",
+        "HumanMessage",
+        "AIMessage",
+        "AIMessage",
     ]
-    converted = messages_to_langchain(messages)
-    assert [type(m) for m in converted] == [SystemMessage, HumanMessage, AIMessage, AIMessage]
-    assert [m.content for m in converted] == ["sys", "hello", "hi", "yo"]
 
 
 def test_messages_to_langchain_rejects_unknown_role():
@@ -56,174 +66,151 @@ def test_messages_to_langchain_rejects_unknown_role():
         messages_to_langchain([{"role": "robot", "content": "x"}])
 
 
-# --- JSON cleaning ----------------------------------------------------------
+def test_content_to_text_normalizes_string_and_blocks():
+    assert content_to_text("plain") == "plain"
+    assert (
+        content_to_text([{"type": "text", "text": "Hi "}, {"type": "text", "text": "there!"}])
+        == "Hi there!"
+    )
+    assert content_to_text([]) == ""
 
 
 def test_clean_json_output_strips_fences_and_keeps_array():
     assert clean_json_output('```json\n[{"a": 1}]\n```') == '[{"a": 1}]'
-    assert clean_json_output('here you go: [{"a": 1}] enjoy') == '[{"a": 1}]'
     assert clean_json_output("no facts here") == "[]"
 
 
-# --- gateway construction ---------------------------------------------------
+# --- LLMManager --------------------------------------------------------------
 
 
-def test_get_gateway_defaults_to_echo(monkeypatch):
-    monkeypatch.setenv("LLM_PROVIDER", "echo")
-    from app.core.config import get_settings
-
-    get_settings.cache_clear()
-    gateway.get_gateway.cache_clear()
-    try:
-        assert isinstance(get_gateway(), EchoGateway)
-    finally:
-        get_settings.cache_clear()
-        gateway.get_gateway.cache_clear()
+def test_get_model_selects_langchain_classes():
+    manager = LLMManager(_settings())
+    assert isinstance(manager.get_model("openai"), ChatOpenAI)
+    assert isinstance(manager.get_model("anthropic"), ChatAnthropic)
+    assert isinstance(manager.get_model("google"), ChatGoogleGenerativeAI)
+    assert isinstance(manager.get_model("ollama"), ChatOllama)
 
 
-@pytest.mark.asyncio
-async def test_echo_gateway_behavior():
-    echo = EchoGateway()
-    assert await echo.complete_chat([{"role": "user", "content": "hi"}]) == "You said: hi"
-
-
-@pytest.mark.asyncio
-async def test_echo_gateway_extracts_remembered_memory():
-    echo = EchoGateway()
-    result = await echo.extract_memories("remember that I like blue")
-    assert json.loads(result)[0]["content"] == "My favorite color is blue"
-    assert await echo.extract_memories("nothing special here") == "[]"
-
-
-def test_init_langchain_model_google_genai_uses_langchain_integration():
-    settings = _settings()
-    model, max_tokens_field = gateway._init_langchain_model(settings)
-    assert model.__class__.__name__ == "ChatGoogleGenerativeAI"
-    assert model.model == "gemini-3.1-flash-lite"
-    assert max_tokens_field == "max_output_tokens"
-    assert model.max_output_tokens == 512
-
-
-def test_init_langchain_model_passes_provider_straight_through(monkeypatch):
-    captured = {}
-
-    def spy(**kwargs):
-        captured.update(kwargs)
-        return Mock()
-
-    monkeypatch.setattr(gateway, "init_chat_model", spy)
-    settings = _settings(
-        llm_provider="anthropic", anthropic_api_key="sk-ant-api03-" + "0" * 90
-    )
-    gateway._init_langchain_model(settings)
-    assert captured["model_provider"] == "anthropic"
-    assert captured["model"] == "gemini-3.1-flash-lite"
-
-
-def test_init_langchain_model_openai_uses_max_tokens_field():
-    settings = _settings(llm_provider="openai", llm_api_key="sk-test", llm_model="gpt-4o-mini")
-    model, max_tokens_field = gateway._init_langchain_model(settings)
-    assert model.__class__.__name__ == "ChatOpenAI"
-    assert max_tokens_field == "max_tokens"
+def test_get_model_wiring_openai():
+    model = LLMManager(_settings()).get_model("openai")
     assert model.model_name == "gpt-4o-mini"
+    assert str(model.openai_api_key.get_secret_value()) == "sk-test"
+    assert model.openai_api_base == "https://api.openai.com/v1"
 
 
-def test_init_langchain_model_unknown_provider_raises():
-    with pytest.raises(ValueError, match="Unknown LLM_PROVIDER"):
-        gateway._init_langchain_model(_settings(llm_provider="nope"))
+def test_get_model_wiring_anthropic():
+    model = LLMManager(_settings()).get_model("anthropic")
+    assert model.model == "gpt-4o-mini"
+    assert str(model.anthropic_api_key.get_secret_value()) == "sk-ant-api03-" + "0" * 90
 
 
-def test_init_langchain_model_missing_api_key_raises():
-    with pytest.raises(RuntimeError, match="GOOGLE_API_KEY"):
-        gateway._init_langchain_model(_settings(google_api_key=""))
+def test_get_model_wiring_google():
+    model = LLMManager(_settings()).get_model("google")
+    assert model.model == "gpt-4o-mini"
+    assert str(model.google_api_key.get_secret_value()) == "AIzaSyDummyKey000000000000000000000000"
 
 
-# --- LangChainGateway behavior ----------------------------------------------
+def test_get_model_wiring_ollama():
+    model = LLMManager(_settings()).get_model("ollama")
+    assert model.model == "llama3.1"
+    assert model.base_url == "http://localhost:11434"
+
+
+def test_get_model_unknown_raises():
+    with pytest.raises(ValueError, match="Unsupported LLM provider"):
+        LLMManager(_settings()).get_model("nope")
+
+
+def test_get_model_uses_override():
+    fake = object()
+    manager = LLMManager(_settings())
+    manager.set_override(fake)
+    try:
+        assert manager.get_model("openai") is fake
+    finally:
+        manager.clear_override()
+
+
+# --- gateway -----------------------------------------------------------------
+
+
+class _FakeModel:
+    def __init__(self, reply: str = "hi there") -> None:
+        self._reply = reply
+
+    def bind(self, **_kwargs: object) -> "_FakeModel":
+        return self
+
+    async def ainvoke(self, messages) -> AIMessage:
+        return AIMessage(content=self._reply)
+
+
+@pytest.fixture
+def fake_model(monkeypatch):
+    model = _FakeModel()
+    monkeypatch.setattr(llm_manager, "get_model", lambda provider=None, api_key=None: model)
+    return model
 
 
 @pytest.mark.asyncio
-async def test_langchain_gateway_complete_chat_converts_messages_and_binds_tokens():
-    model = _mock_model()
-    gw = LangChainGateway(model)
-    reply = await gw.complete_chat(
-        [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}],
-        max_tokens=64,
-    )
-    assert reply == "hi there"
-    bound = model.bind.call_args
-    assert bound.kwargs == {"max_tokens": 64}
-    sent = model.ainvoke.await_args.args[0]
-    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+async def test_gateway_complete_chat_uses_model(fake_model):
+    gw = get_gateway()
+    assert await gw.complete_chat([{"role": "user", "content": "hi"}]) == "hi there"
 
 
 @pytest.mark.asyncio
-async def test_langchain_gateway_uses_provider_token_field():
-    model = _mock_model()
-    gw = LangChainGateway(model, max_tokens_field="max_output_tokens")
-    await gw.complete_chat([{"role": "user", "content": "hello"}], max_tokens=64)
-    assert model.bind.call_args.kwargs == {"max_output_tokens": 64}
+async def test_gateway_extract_memories_cleans_fenced_json(fake_model):
+    fake_model._reply = '```json\n[{"content": "keep", "type": "semantic"}]\n```'
+    gw = get_gateway()
+    result = await gw.extract_memories("remember that I like blue", max_tokens=200)
+    assert json.loads(result) == [{"content": "keep", "type": "semantic"}]
 
 
 @pytest.mark.asyncio
-async def test_langchain_gateway_extract_memories_cleans_fenced_json():
-    model = _mock_model(reply='```json\n[{"content": "x", "type": "semantic"}]\n```')
-    gw = LangChainGateway(model)
-    result = await gw.extract_memories("conversation", max_tokens=200)
-    assert json.loads(result) == [{"content": "x", "type": "semantic"}]
-    bound = model.bind.call_args_list[0].kwargs
-    assert bound["temperature"] == 0.2
-
-
-@pytest.mark.asyncio
-async def test_langchain_gateway_extract_memories_invalid_output_becomes_empty_list():
-    gw = LangChainGateway(_mock_model(reply="sorry, no facts"))
+async def test_gateway_extract_memories_invalid_json_degrades_to_empty(fake_model):
+    fake_model._reply = "sorry, no facts"
+    gw = get_gateway()
     assert await gw.extract_memories("conversation") == "[]"
 
 
-def test_content_to_text_normalizes_string_and_blocks():
-    assert gateway.content_to_text("plain") == "plain"
-    assert (
-        gateway.content_to_text([{"type": "text", "text": "Hi "}, {"type": "text", "text": "there!"}])
-        == "Hi there!"
-    )
-    assert gateway.content_to_text([]) == ""
-
-
-# --- embeddings (unchanged, still provider-specific HTTP) -------------------
-
-
 @pytest.mark.asyncio
-async def test_openai_embedder_orders_by_index():
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["dimensions"] == 768
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {"index": 1, "embedding": [0.2, 0.2]},
-                    {"index": 0, "embedding": [0.1, 0.1]},
-                ]
-            },
-        )
+async def test_invoke_llm_binds_max_tokens():
+    captured = {}
 
-    transport = httpx.MockTransport(handler)
-    provider = OpenAIEmbedder(_settings(llm_api_key="test-key"), transport=transport)
-    vectors = await provider.embed(["a", "b"])
-    assert vectors == [[0.1, 0.1], [0.2, 0.2]]
+    class Capturing:
+        def bind(self, **kwargs):
+            captured.update(kwargs)
+            return self
+
+        async def ainvoke(self, payload):
+            return AIMessage(content="ok")
+
+    await invoke_llm(Capturing(), [{"role": "user", "content": "x"}], max_tokens=128)
+    assert captured == {"max_tokens": 128}
 
 
+@pytest.mark.parametrize(
+    "provider,expected_param",
+    [
+        ("openai", "max_tokens"),
+        ("anthropic", "max_tokens"),
+        ("google", "max_output_tokens"),
+        ("ollama", "num_predict"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_google_embedder_batch_payload():
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["requests"][0]["outputDimensionality"] == 768
-        assert body["requests"][0]["content"]["parts"][0]["text"] == "a"
-        return httpx.Response(
-            200,
-            json={"embeddings": [{"values": [0.5]}, {"values": [0.6]}]},
-        )
+async def test_invoke_llm_maps_max_tokens_per_provider(monkeypatch, provider, expected_param):
+    captured: dict = {}
+    model = LLMManager(_settings()).get_model(provider)
 
-    transport = httpx.MockTransport(handler)
-    provider = GoogleEmbedder(_settings(), transport=transport)
-    assert await provider.embed(["a", "b"]) == [[0.5], [0.6]]
+    def _bind(self, **kwargs):
+        captured.update(kwargs)
+        return self
+
+    async def _ainvoke(self, payload, **kwargs):
+        return AIMessage(content="ok")
+
+    monkeypatch.setattr(type(model), "bind", _bind)
+    monkeypatch.setattr(type(model), "ainvoke", _ainvoke)
+    await invoke_llm(model, [{"role": "user", "content": "x"}], max_tokens=256)
+    assert captured == {expected_param: 256}

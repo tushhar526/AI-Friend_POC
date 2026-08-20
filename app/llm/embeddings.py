@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.core.errors import EmbeddingError
 from app.core.retry import with_retry
 
 _TOKEN_RE = re.compile(r"[a-z0-9']+")
@@ -77,7 +78,11 @@ class OpenAIEmbedder(EmbeddingProvider):
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not self.api_key:
-            raise RuntimeError("LLM_API_KEY is not configured")
+            raise EmbeddingError(
+                "OpenAI API key is not configured; set LLM_API_KEY in .env",
+                provider="openai",
+                operation="embed",
+            )
         payload: dict[str, Any] = {"model": self.model, "input": texts}
         if self.dim:
             payload["dimensions"] = self.dim
@@ -92,15 +97,30 @@ class OpenAIEmbedder(EmbeddingProvider):
                 response.raise_for_status()
                 return response
 
-        response = await with_retry(
-            _call,
-            name=f"OpenAIEmbedder({self.model})",
-            attempts=self.retry_attempts,
-            base_delay=self.retry_base_delay,
-        )
-        data = response.json()["data"]
-        data.sort(key=lambda item: item["index"])
-        return [item["embedding"] for item in data]
+        try:
+            response = await with_retry(
+                _call,
+                name=f"OpenAIEmbedder({self.model})",
+                attempts=self.retry_attempts,
+                base_delay=self.retry_base_delay,
+            )
+            data = response.json()["data"]
+            data.sort(key=lambda item: item["index"])
+            return [item["embedding"] for item in data]
+        except EmbeddingError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            raise EmbeddingError(
+                f"OpenAI embedding request failed (HTTP {exc.response.status_code})",
+                provider="openai",
+                operation="embed",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise EmbeddingError(
+                "OpenAI embedding request failed (network error)",
+                provider="openai",
+                operation="embed",
+            ) from exc
 
 
 class GoogleEmbedder(EmbeddingProvider):
@@ -123,7 +143,11 @@ class GoogleEmbedder(EmbeddingProvider):
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not self.api_key:
-            raise RuntimeError("GOOGLE_API_KEY is not configured")
+            raise EmbeddingError(
+                "Google API key is not configured; set GOOGLE_API_KEY in .env",
+                provider="google",
+                operation="embed",
+            )
         requests = [
             {
                 "model": f"models/{self.model}",
@@ -143,14 +167,29 @@ class GoogleEmbedder(EmbeddingProvider):
                 response.raise_for_status()
                 return response
 
-        response = await with_retry(
-            _call,
-            name=f"GoogleEmbedder({self.model})",
-            attempts=self.retry_attempts,
-            base_delay=self.retry_base_delay,
-        )
-        data = response.json()["embeddings"]
-        return [item["values"] for item in data]
+        try:
+            response = await with_retry(
+                _call,
+                name=f"GoogleEmbedder({self.model})",
+                attempts=self.retry_attempts,
+                base_delay=self.retry_base_delay,
+            )
+            data = response.json()["embeddings"]
+            return [item["values"] for item in data]
+        except EmbeddingError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            raise EmbeddingError(
+                f"Google embedding request failed (HTTP {exc.response.status_code})",
+                provider="google",
+                operation="embed",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise EmbeddingError(
+                "Google embedding request failed (network error)",
+                provider="google",
+                operation="embed",
+            ) from exc
 
 
 _EMBEDDERS: dict[str, type[EmbeddingProvider]] = {

@@ -5,12 +5,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.personality import (
-    BEHAVIORAL_GUARDRAILS,
-    MEMORY_USE_RULES,
-    PERSONA_PROFILE,
-    SYSTEM_PROMPT,
-)
+from app.core.personality import SYSTEM_PROMPT
 from app.core.time import app_tzinfo, format_datetime, format_relative_time, now_local
 from app.db import repositories as repo
 from app.db.models import Memory
@@ -120,11 +115,6 @@ def _render_conversation_state(state: ConversationState) -> str | None:
     return "## Conversation state\n" + "\n".join(lines)
 
 
-def _render_persona_profile() -> str:
-    guidance = " · ".join(f"{key.capitalize()} {value}" for key, value in PERSONA_PROFILE.items())
-    return f"{guidance} (soft guidance — adapt to the user, not rigid rules)"
-
-
 def build_system_message(
     preferences: dict,
     memories: list[Memory],
@@ -145,8 +135,6 @@ def build_system_message(
         )
 
     parts.append("## Core personality\n\n" + SYSTEM_PROMPT.strip())
-    parts.append("## Voice profile\n" + _render_persona_profile())
-    parts.append("## Behavioral guardrails\n\n" + BEHAVIORAL_GUARDRAILS.strip())
 
     if include_preferences and preferences:
         parts.append(
@@ -160,8 +148,6 @@ def build_system_message(
         )
         parts.append(
             "## Potentially relevant memories\n"
-            + MEMORY_USE_RULES
-            + "\n"
             + "Listed roughly in order of relevance to the current message.\n"
             + lines
         )

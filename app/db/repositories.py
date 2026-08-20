@@ -209,57 +209,52 @@ async def upsert_embedding(
     await session.flush()
 
 
-async def find_similar_memory(
-    session: AsyncSession, user_id: uuid.UUID, query_vector: list[float], threshold: float
-) -> Memory | None:
-    distance = MemoryEmbedding.embedding.cosine_distance(query_vector)
-    stmt = (
-        select(Memory, distance.label("distance"))
-        .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
-        .where(Memory.user_id == user_id, Memory.status == "active")
-        .order_by(distance)
-        .limit(1)
-    )
-    row = (await session.execute(stmt)).first()
-    if row is None:
-        return None
-    memory, dist = row
-    if 1 - float(dist) >= threshold:
-        return memory
-    return None
-
-
-async def retrieve_similar_memories(
+async def vector_search_ids(
     session: AsyncSession,
     user_id: uuid.UUID,
     query_vector: list[float],
     top_k: int,
-    threshold: float,
     include_sensitive: bool = False,
-) -> list[tuple[Memory, float]]:
+) -> list[tuple[uuid.UUID, float]]:
+    """Top-k candidate (memory_id, similarity) pairs from the pgvector index.
+
+    Applies the security-relevant filters that are cheap in SQL (ownership,
+    active status, temporal validity, sensitivity) and returns raw cosine
+    similarity scores in [0, 1]. Thresholding and confidence reranking happen in
+    the memory layer so every vector-store provider behaves identically.
+    """
     now = datetime.now(timezone.utc)
     distance = MemoryEmbedding.embedding.cosine_distance(query_vector)
     stmt = (
-        select(Memory, distance.label("distance"))
+        select(Memory.id, distance.label("distance"))
         .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
         .where(Memory.user_id == user_id)
         .where(Memory.status == "active")
         .where((Memory.valid_until.is_(None)) | (Memory.valid_until >= now))
         .where((Memory.valid_from.is_(None)) | (Memory.valid_from <= now))
         .order_by(distance)
-        .limit(top_k * 3)
+        .limit(top_k)
     )
     if not include_sensitive:
         stmt = stmt.where(Memory.sensitivity != "sensitive")
     rows = (await session.execute(stmt)).all()
-    scored: list[tuple[Memory, float]] = []
-    for memory, dist in rows:
-        similarity = 1 - float(dist)
-        if similarity >= threshold:
-            score = 0.7 * similarity + 0.3 * memory.confidence
-            scored.append((memory, score))
-    scored.sort(key=lambda pair: pair[1], reverse=True)
-    return scored[:top_k]
+    return [(row[0], 1 - float(row[1])) for row in rows]
+
+
+async def get_memories_by_ids(session: AsyncSession, memory_ids: list[uuid.UUID]) -> list[Memory]:
+    if not memory_ids:
+        return []
+    result = await session.execute(select(Memory).where(Memory.id.in_(memory_ids)))
+    return list(result.scalars().all())
+
+
+async def delete_embeddings(session: AsyncSession, ids: list[uuid.UUID]) -> int:
+    if not ids:
+        return 0
+    result = await session.execute(
+        delete(MemoryEmbedding).where(MemoryEmbedding.memory_id.in_(ids))
+    )
+    return result.rowcount or 0
 
 
 async def expire_temporary_memories(session: AsyncSession) -> int:

@@ -37,11 +37,18 @@ Requirements: Docker Engine with the Compose plugin, Python 3.12+ for the CLI to
 - **API**: FastAPI (async) on port `8000` in the container, published as `8010` on the host.
 - **Database**: PostgreSQL 16 with the `pgvector` extension for semantic memory search
   (`vector(768)`), accessed via SQLAlchemy 2.x async and Alembic migrations.
-- **LLM layer**: Provider-agnostic chat models through LangChain 1.x `init_chat_model`
-  (`google_genai`, `openai`, `anthropic`, plus a built-in `echo` mock), with a pluggable
-  embedder abstraction (hash-based mock, OpenAI, Google).
+- **LLM layer**: Provider-agnostic chat models behind a two-layer seam: the
+  `LLMManager` composition root (`app/llm/manager.py`, the only module importing
+  langchain vendor SDKs: openai / anthropic / google / ollama) and a
+  prompting/parsing gateway (`app/llm/gateway.py`), with a pluggable embedder
+  abstraction (hash-based mock, OpenAI, Google).
+- **Audio modalities**: pluggable Speech-to-Text and Text-to-Speech providers
+  (`app/audio/`) — STT turns audio into text for the existing conversation pipeline,
+  TTS turns replies back into audio. Voice is an input/output layer, never a separate
+  conversation system.
 - **Memory system**: per-message extraction of candidate memories (with confidence scoring,
-  deduplication, versioning, and RAG retrieval when generating replies).
+  deduplication, versioning, and RAG retrieval — pgvector by default, Milvus or an
+  in-memory mock behind the `VectorStore` interface).
 - **Background work**: in-process `asyncio` worker tasks for memory extraction and temporary
   memory expiry — no Redis, Celery, or external queue required.
 - **Auth**: JWT bearer tokens + bcrypt password hashing; every query is scoped to the current
@@ -74,7 +81,7 @@ deleted, or allowed to expire if classified as temporary.
 | Web framework    | FastAPI + uvicorn                                                   |
 | ORM              | SQLAlchemy 2.x (async) + Alembic                                    |
 | Database         | PostgreSQL 16 + `pgvector` (HNSW index)                             |
-| LLM access       | LangChain 1.x `init_chat_model` (Google, OpenAI, Anthropic, echo)   |
+| LLM access       | Pluggable providers (Gemini, OpenAI, Anthropic, echo) via `app/llm`  |
 | Embeddings       | pgvector + pluggable embedders (Hash, OpenAI, Google)               |
 | Auth             | JWT (access token) + bcrypt                                         |
 | Background       | In-process `asyncio` worker (memory extraction, cleanup)            |
@@ -107,13 +114,15 @@ deleted, or allowed to expire if classified as temporary.
                          │  conversations.service · users.service       │
                          │  context.service (assembles system prompt)   │
                          ├──────────────────────┬───────────────────────┤
-                         │      Memory system   │      LLM layer        │
-                         │  extraction (JSON    │  gateway: echo /      │
-                         │  candidates, dedup)  │  LangChain providers, │
-                         │  retrieval (RAG,     │  key mapping, JSON    │
-                         │  reranking) · patch  │  cleaning             │
-                         │  (versioned)         │  embeddings: hash /   │
-                         │                      │  OpenAI / Google      │
+│      Memory system      │      LLM layer        │
+                         │  extraction (JSON      │  providers: echo /    │
+                         │  candidates, dedup)    │  openai / anthropic /  │
+                         │  retrieval (RAG,       │  gemini (no SDKs in   │
+                         │  reranking) · patch    │  business logic)      │
+                         │  (versioned)           │  gateway: prompts,    │
+                         │  vector store:         │  parsing, key mapping │
+                         │  pgvector / mock/      │  embeddings: hash /   │
+                         │  milvus                │  OpenAI / Google      │
                          ├──────────────────────┴───────────────────────┤
                          │           Persistence (SQLAlchemy)           │
                          │  models: users, conversations, turns,        │
@@ -134,14 +143,14 @@ deleted, or allowed to expire if classified as temporary.
 ### Request lifecycle
 
 ```
-POST /api/v1/conversations/{id}/send
+POST /api/v1/conversations/{id}/messages
   1. get_current_user                       JWT -> user row (bcrypt not re-checked per request)
   2. Load user preferences + child-channel safety check
   3. Embed the newest user message          (hash / OpenAI / Google embedder)
-  4. Retrieve relevant memories             pgvector similarity search + rerank
+  4. Retrieve relevant memories             vector store (pgvector | mock | milvus) + rerank
   5. Assemble context                       recent turns (budgeted) + memories + preferences
   6. Build system message                   persona + guardrails + memory-use rules + timestamp
-  7. Generate reply                         LLMGateway (echo | LangChain providers)
+  7. Generate reply                         LLM gateway (echo | openai | anthropic | gemini)
   8. Record both turns                      ConversationTurn rows (user + assistant)
   9. Enqueue memory extraction              async worker extracts candidates & stores memories
  10. Return reply + memory ids used
@@ -170,6 +179,7 @@ AI-Friend/P.O.C/
 │   ├── core/
 │   │   ├── config.py               # pydantic-settings, .env
 │   │   ├── personality.py          # persona, guardrails, memory-use rules
+│   │   ├── errors.py               # ProviderError hierarchy (LLM/embeddings/vector/queue/audio)
 │   │   ├── security.py             # jwt encode/decode, password hashing
 │   │   ├── rate_limit.py           # sliding-window in-memory limiter
 │   │   ├── logging_setup.py        # structured console logging
@@ -184,13 +194,26 @@ AI-Friend/P.O.C/
 │   │   └── service.py              # send-message orchestration
 │   ├── context/
 │   │   └── service.py              # context assembly, system prompt
+│   ├── audio/
+│   │   ├── base.py                 # STTProvider / TTSProvider + result types
+│   │   ├── stt.py                  # STT registry + get_stt_provider()
+│   │   ├── tts.py                  # TTS registry + get_tts_provider()
+│   │   ├── service.py              # transcribe_audio / synthesize_speech
+│   │   ├── validation.py           # upload validation + format sniffing
+│   │   ├── exceptions.py           # audio error hierarchy
+│   │   └── providers/              # mock | openai STT, mock | gtts TTS
 │   ├── memory/
 │   │   ├── extraction.py           # LLM-driven memory extraction
 │   │   ├── retrieval.py            # RAG retrieval helpers
 │   │   └── service.py              # memory list/patch/delete
 │   ├── llm/
-│   │   ├── gateway.py              # LLMGateway: echo + LangChain
-│   │   └── embeddings.py           # Hash/OpenAI/Google embedders
+│   │   ├── manager.py              # LLMManager (langchain-backed) + invoke_llm + llm_semaphore
+│   │   ├── gateway.py              # LLMGateway + ProviderGateway + get_gateway
+│   │   └── embeddings.py           # Hash/OpenAI/Google embedders + get_embedder()
+│   ├── vector/
+│   │   ├── base.py                 # VectorStore ABC + records/results
+│   │   ├── factory.py              # store registry + get_vector_store()
+│   │   └── providers/              # pgvector | mock | milvus
 │   ├── db/
 │   │   ├── base.py                 # DeclarativeBase + naming conventions
 │   │   ├── models.py               # ORM models + HNSW index
@@ -198,7 +221,7 @@ AI-Friend/P.O.C/
 │   │   └── repositories.py         # typed data-access functions
 │   └── workers/
 │       └── queue.py                # asyncio worker: memory + cleanup
-├── tests/                          # pytest suite (48 tests)
+├── tests/                          # pytest suite (123 tests)
 ├── scripts/
 │   └── chat_cli.py                 # interactive terminal client
 ├── docker/
@@ -240,7 +263,9 @@ AI-Friend/P.O.C/
 | POST   | `/api/v1/conversations`                 | yes   | Create conversation                            |
 | GET    | `/api/v1/conversations`                 | yes   | List conversations (newest first)              |
 | GET    | `/api/v1/conversations/{id}`            | yes   | Conversation detail + turns                    |
-| POST   | `/api/v1/conversations/{id}/send`       | yes   | Send a message, get an AI reply                |
+| POST   | `/api/v1/conversations/{id}/messages`  | yes   | Send a message, get an AI reply                |
+| POST   | `/api/v1/audio/transcribe`             | yes   | STT: upload audio (multipart) -> transcript    |
+| POST   | `/api/v1/audio/synthesize`             | yes   | TTS: JSON `{text}` -> audio response           |
 | GET    | `/api/v1/memories`                      | yes   | List user memories (active only)               |
 | PATCH  | `/api/v1/memories/{memory_id}`          | yes   | Update memory (creates a version)              |
 | DELETE | `/api/v1/memories/{memory_id}`          | yes   | Delete memory (soft delete)                    |
@@ -269,23 +294,21 @@ AI-Friend/P.O.C/
 
 ### Sending a message (`app/conversations/service.py`)
 
-`send_message` validates ownership, then:
+`send_message` validates ownership and active status, then:
 
-1. Loads user preferences (channel config, model selection, child-channel flag).
-2. **Child-channel guard**: if the conversation is flagged as a child/parent-facing channel,
-   messages hitting protected topics are answered with a fixed refusal turn instead of being
-   sent to the model.
-3. Embeds the newest user message and retrieves top relevant memories (see Memory System).
-4. Assembles the conversation context (budgeted recent turns + retrieved memories +
-   preferences) and builds the persona-driven system message (see Context Assembly).
-5. Calls the configured `LLMGateway` to generate the assistant reply.
-6. Stores both turns with consecutive `turn_index` values.
-7. Enqueues a background extraction job for the new turn pair; the replay of extraction
-   happens on the worker, so the API response stays fast.
-8. Returns the reply plus the ids of memories that were used in generation.
+1. Persists the user turn via `next_turn_index`; a conversation without a title inherits one
+   from the first message prefix.
+2. `assemble_context` loads preferences, retrieves relevant memories for the newest user
+   message (embedding it via the configured embedder), loads the recent-turn window, infers
+   conversation state, and budgets the system block (see Context Assembly).
+3. The configured `LLMGateway` generates the assistant reply.
+4. The AI turn is persisted with the next `turn_index`.
+5. Memory extraction for the turn pair is enqueued on the background worker — the API
+   response does not wait for it.
+6. Both turns plus the ids of the memories used in generation are returned to the client.
 
-A final safety desync guard: if the model returned no usable content, a generic fallback
-reply is returned so the user never sees an empty turn.
+Because voice flows through the same entry point (`STT -> text -> send_message`), text and
+voice conversations share the identical context, memory, personality, and LLM pipeline.
 
 ---
 
@@ -298,11 +321,11 @@ Before every generation the backend assembles a compact, token-aware context:
    source turn, and the last `context_recent_turns` (default 20) conversation turns.
 2. **System prompt**: `build_system_message` composes — in order — the current moment
    (`Current date and time: <ISO-8601 with offset> (<TZ name>)`, e.g.
-   `2026-08-17T14:32:00+00:00 (UTC)`) so the model always knows what "now" is, the core
-   personality (SYSTEM_PROMPT), a one-line voice profile from `PERSONA_PROFILE`, the
-   behavioral guardrails, the user's preferences as JSON, the potentially relevant memories
-   (each rendered as `- (type) content (from YYYY-MM-DD, N ago)` under `MEMORY_USE_RULES`),
-   and a conversation-state block (see below).
+   `2026-08-17T14:32:00+00:00 (UTC)`) so the model always knows what "now" is, the
+   all-in-one persona and behavioral contract (`SYSTEM_PROMPT`), the user's preferences as
+   JSON, the potentially relevant memories (each rendered as
+   `- (type) content (from YYYY-MM-DD, N ago)`), and a conversation-state block (see
+   below).
 3. **Budget pruning** against one total budget, `context_max_tokens` (default 6000):
    `estimate_tokens` counts 1 token per 4 characters (`max(1, len // 4)`).
    - Priority 1–2: keep the system block and the newest turns; pop the **oldest** turns
@@ -318,12 +341,13 @@ Before every generation the backend assembles a compact, token-aware context:
    in a follow-up question turn, the model is steered to lean on stored facts instead of
    guessing.
 
-### Persona & guardrails (`app/core/personality.py`)
+### Persona (`app/core/personality.py`)
 
-The companion identity is defined in `PERSONA_PROFILE` (traits, values, communication style),
-`SYSTEM_PROMPT`, `BEHAVIORAL_GUARDRAILS` (stay supportive, respect boundaries, protect
-privacy), and `MEMORY_USE_RULES` (when to prefer stored facts over guesses, when to stop and
-ask). These constants are intended to be tunable without touching code.
+`SYSTEM_PROMPT` is the single behavioral contract: core identity, conversational style
+(follow the user's lead, natural presence over engagement), knowledge display discipline,
+helpfulness, memory behavior (use memory implicitly, never announce it, never invent), and
+uncertainty handling. Earlier separate constants (`PERSONA_PROFILE`, `BEHAVIORAL_GUARDRAILS`,
+`MEMORY_USE_RULES`) were merged into this one prompt; it is tunable without touching code.
 
 ---
 
@@ -371,24 +395,28 @@ ask). These constants are intended to be tunable without touching code.
    last turn). Extraction failures are logged and the job exits gracefully, never failing
    the API request that enqueued it.
 
-### Retrieval (RAG, `app/memory/retrieval.py` + `repositories.retrieve_similar_memories`)
+### Retrieval (RAG, `app/memory/retrieval.py` + `app/vector`)
 
-1. The user's newest message is embedded with the configured embedder (hash / OpenAI /
-   Google).
-2. pgvector nearest-neighbor search pulls `top_k * 3` candidate memories (HNSW index),
-   excluding `deleted`/`expired` states, temporary memories past `valid_until`, and
-   `sensitive`-sensitivity memories (`include_sensitive=False` by default).
-3. Candidates are filtered to `similarity >= memory_retrieval_threshold` (0.35), then
-   **reranked** with `score = 0.7 * similarity + 0.3 * confidence`.
-4. The top `memory_retrieval_top_k` (default 8) memories are returned for context assembly;
-   `app/context/service.py` re-filters sensitive entries as defense in depth.
+1. The user's newest message is embedded with the configured embedder (hash /
+   OpenAI / Google).
+2. The configured vector store (`pgvector` by default, or `mock`/`milvus`)
+   pulls `top_k * 3` candidate ids by cosine similarity, applying ownership and
+   validity filters server-side where it can.
+3. The `Memory` rows are fetched by id and re-validated (ownership, active
+   status, temporal validity, `sensitivity != 'sensitive'` unless
+   `include_sensitive=True`) — defense in depth.
+4. Candidates are filtered to `similarity >= memory_retrieval_threshold`
+   (0.35), then **reranked** with `score = 0.7 * similarity + 0.3 * confidence`.
+5. The top `memory_retrieval_top_k` (default 8) memories are returned for
+   context assembly; `app/context/service.py` re-filters sensitive entries as
+   defense in depth.
 
 ### Patching & versioning (`app/memory/service.py`)
 
 `PATCH /api/v1/memories/{id}` validates ownership, applies partial updates (content, type,
 confidence, status), **recomputes and upserts the embedding** when content changes, and
-writes a `MemoryVersion` entry describing before/after. `DELETE` is a soft delete;
-deleting a conversation answers to `DELETE /api/v1/users/me/data` as a full user wipe.
+writes a `MemoryVersion` entry describing before/after. `DELETE /api/v1/memories/{id}` is a
+soft delete; `DELETE /api/v1/users/me/data` performs the full per-user data wipe.
 
 ### List behavior
 
@@ -412,18 +440,120 @@ deleting a conversation answers to `DELETE /api/v1/users/me/data` as a full user
 
 ## LLM Gateway (`app/llm/gateway.py`)
 
-`LLMGateway` is the single seam between the app and model providers:
+Two seams isolate business logic from model vendors:
 
-- **EchoGateway** — deterministic mock that answers from the context (used in tests, demo,
-  and as a no-network fallback). The demo and test suites pair it with the hash embedder.
-- **LangChainGateway** — wraps LangChain 1.x `init_chat_model(model_provider=...,
-  model=...)` with `LLM_PROVIDER` passed verbatim as the provider name (`google_genai`,
-  `openai`, `anthropic`). Provider-specific output-token field names are mapped
-  (`google_genai -> max_output_tokens`); other providers use their native key.
-- Every gateway call goes through the shared retry helper, and model output is normalized
-  (`messages_to_langchain`, `content_to_text`, `clean_json_output`) before parsing.
-- `MEMORY_EXTRACTION_SYSTEM_PROMPT` in this module drives the structured memory extraction
-  prompt used by the worker.
+- **`LLMManager`** (`app/llm/manager.py`) — the composition root that builds
+  langchain chat models (openai / anthropic / google / ollama). It is the only
+  module that imports third-party LLM SDKs.
+- **`LLMGateway`** (`gateway.py`) — holds all prompting/parsing business
+  logic: the `MEMORY_EXTRACTION_SYSTEM_PROMPT`, `clean_json_output`, and
+  `ProviderGateway`, which delegates to `llm_manager` and runs extraction at
+  temperature 0.2 with output validation (invalid JSON degrades to `"[]"`).
+- `get_gateway()` returns a `ProviderGateway` over `llm_manager` (the cached
+  `LLMManager` composition root in `app/llm/manager.py`). Third-party LLM SDKs
+  are confined to `manager.py`; `gateway.py` holds only prompt/parsing logic.
+- Every outbound LLM call goes through `invoke_llm` (`asyncio.Semaphore`
+  bounded by `LLM_CONCURRENCY_LIMIT`) and the embedders use the shared retry
+  helper (`app/core/retry.py`).
+
+---
+
+## Audio Modalities (STT / TTS)
+
+**Voice is a modality, not a separate conversation system.** STT produces text, the existing
+conversation system processes that text (same context, memory, personality, and LLM), and
+TTS converts the reply back into audio:
+
+```
+Voice Input -> STT -> Text -> Conversation -> Context -> Memory -> LLM -> Text -> TTS -> Voice Output
+```
+
+### Provider abstractions (`app/audio/base.py`)
+
+The application depends only on two interfaces:
+
+- `STTProvider.transcribe(audio: bytes, *, content_type, language) -> STTResult`
+  (`transcript`, `language`, optional `duration`/`confidence`)
+- `TTSProvider.synthesize(text: str, *, language) -> TTSResult`
+  (`audio` bytes, `content_type`, optional `format`/`duration`)
+
+No provider-specific objects, request formats, or SDK types cross these boundaries.
+
+### Providers (`app/audio/providers/`)
+
+One registry per modality (mirroring `app/llm/embeddings.py`), selected via configuration:
+
+| Modality | Provider | Notes                                                        |
+| -------- | -------- | ------------------------------------------------------------ |
+| STT      | `mock`   | Deterministic offline stub (`STT_PROVIDER=mock`, default)    |
+| STT      | `openai` | OpenAI-compatible `POST {STT_BASE_URL}/audio/transcriptions` (multipart), retried via `with_retry`; 401 -> authentication error |
+| STT      | `google` | Gemini `:generateContent` with inline audio; model from `STT_MODEL`, key from `GOOGLE_API_KEY`; 401/403 -> authentication error |
+| TTS      | `mock`   | Deterministic offline stub                                    |
+| TTS      | `gtts`   | gTTS (Google Translate TTS, **no API key**, requires internet) |
+
+- The gTTS provider is the only module that imports gTTS. Its synchronous call runs via
+  `asyncio.to_thread` (never blocking the event loop) and writes into an in-memory
+  `BytesIO` — **no audio is ever written to disk**.
+- `get_stt_provider()` / `get_tts_provider()` are the single factory points; unknown
+  providers raise `ValueError` listing the valid names, exactly like the LLM/embedding
+  registries.
+- Error translation happens in `app/audio/service.py`: provider failures become
+  `AudioError` subclasses (400/413/415/502), the real cause is logged, and raw provider
+  stack traces or credentials never reach API clients.
+
+### Endpoints
+
+| Method | Path                          | Request                        | Response                              |
+| ------ | ----------------------------- | ------------------------------ | ------------------------------------- |
+| POST   | `/api/v1/audio/transcribe`    | multipart: `audio` file (+ optional `language` form field) | JSON `TranscribeResponse` |
+| POST   | `/api/v1/audio/synthesize`    | JSON `{"text": ..., "language": ...}` | audio bytes with correct `Content-Type` (e.g. `audio/mpeg`) |
+
+Upload validation (`app/audio/validation.py`): empty payloads (400), size over
+`AUDIO_MAX_UPLOAD_BYTES` (413, enforced while reading), and unknown formats (415) are
+rejected *before* any provider is contacted. The client MIME type is not trusted blindly —
+magic bytes (RIFF/WAVE, OggS, ID3/MPEG frames, EBML, ftyp) are sniffed first, with the
+declared type used only as a fallback. Both endpoints require auth and are rate-limited per
+user.
+
+### gTTS setup
+
+`TTS_PROVIDER=gtts` (default) synthesizes via Google Translate's servers — no key needed.
+`TTS_LANGUAGE` sets the default language (ISO 639-1, e.g. `en`, `hi`); requests can
+override it per call. Because audio (both uploads and synthesized output) is user data,
+nothing is persisted, transcripts are not logged, and the privacy note below applies.
+
+### Google Gemini STT setup
+
+`STT_PROVIDER=google` transcribes via the Gemini API (httpx against `GOOGLE_BASE_URL`,
+same conventions as the Google embedding provider — no extra dependency). Example:
+
+```
+STT_PROVIDER=google
+STT_MODEL=gemini-3.1-flash-lite
+GOOGLE_API_KEY=...
+```
+
+The model name is never hardcoded in code — it is read from `STT_MODEL`, and the key is
+shared with the Gemini LLM/embeddings (`GOOGLE_API_KEY`). Switching models is a `.env`
+edit only; any Gemini model with audio input support works. Invalid keys return a
+`ProviderAuthenticationError` (not retried); transient failures (429/5xx) are retried via
+`with_retry`, and errors surface as 502 `SpeechToTextError` from the API.
+
+### Replacing gTTS later
+
+Add a class implementing `TTSProvider` in `app/audio/providers/`, register it in
+`_TTS_PROVIDERS` in `app/audio/tts.py`, and set `TTS_PROVIDER` — nothing else changes.
+The conversation layer only ever calls `synthesize(text)`. The same applies to STT
+providers via `_STT_PROVIDERS`. [Planned: a voice orchestration endpoint that composes
+`transcribe -> conversation -> synthesize` in one call, and streaming audio output.]
+
+### Privacy
+
+Audio uploads and generated speech may leave the application's infrastructure whenever a
+cloud STT/TTS provider is configured (gTTS sends text to Google; `STT_PROVIDER=openai`
+sends audio to the configured endpoint; `STT_PROVIDER=google` sends audio to the Gemini
+API). The mock providers are fully local for development. No audio is retained
+server-side in either case.
 
 ---
 
@@ -472,10 +602,13 @@ environment variable name is the upper-cased field name (pydantic-settings):
 | `JWT_ALGORITHM`           | `HS256`                                            | Token signing algorithm                   |
 | `JWT_EXPIRE_MINUTES`      | `10080` (7 days)                                   | Access-token lifetime                     |
 | `RATE_LIMIT_PER_MINUTE`   | `60`                                               | Requests per client per minute            |
-| `LLM_PROVIDER`            | `echo`                                             | `google_genai` \| `openai` \| `anthropic` |
-| `LLM_MODEL`               | `gpt-4o-mini`                                      | Model name passed to `init_chat_model`    |
+| `LLM_PROVIDER`            | `ollama`                                           | `openai` \| `anthropic` \| `google` \| `ollama` |
+| `LLM_MODEL`               | `gpt-4o-mini`                                      | Model name passed to the chosen provider |
 | `LLM_MAX_TOKENS`          | `512`                                              | Max output tokens per reply               |
 | `LLM_TEMPERATURE`         | `0.7`                                              | Generation temperature                    |
+| `LLM_CONCURRENCY_LIMIT`   | `8`                                               | Max concurrent LLM calls (`asyncio.Semaphore`) |
+| `OLLAMA_MODEL`            | `llama3.1`                                         | Model for `LLM_PROVIDER=ollama`           |
+| `OLLAMA_BASE_URL`         | `http://localhost:11434`                           | Ollama base URL                           |
 | `LLM_BASE_URL`            | `https://api.openai.com/v1`                        | OpenAI-compatible base URL                |
 | `EMBEDDING_PROVIDER`      | `hash`                                             | `hash` \| `openai` \| `google`            |
 | `EMBEDDING_MODEL`         | `text-embedding-3-small`                           | Embedding model name                      |
@@ -487,12 +620,25 @@ environment variable name is the upper-cased field name (pydantic-settings):
 | `MEMORY_DEDUP_THRESHOLD`  | `0.92`                                             | Extraction dedup similarity               |
 | `RETRY_ATTEMPTS`          | `3`                                                | Retry policy (see Reliability)            |
 | `RETRY_BASE_DELAY`        | `0.5`                                              | Initial backoff seconds                   |
+| `STT_PROVIDER`            | `mock`                                             | `mock` \| `openai` \| `google` (see Audio Modalities) |
+| `STT_MODEL`               | `whisper-1`                                        | STT model name (e.g. `gemini-3.1-flash-lite` for `google`) |
+| `STT_BASE_URL`            | `https://api.openai.com/v1`                        | OpenAI-compatible transcriptions URL     |
+| `STT_API_KEY`             | ``                                                 | OpenAI-compatible STT key (not stored anywhere) |
+| `TTS_PROVIDER`            | `gtts`                                             | `gtts` \| `mock` (see Audio Modalities)  |
+| `TTS_LANGUAGE`            | `en`                                               | Default synthesis language (ISO 639-1)   |
+| `AUDIO_MAX_UPLOAD_BYTES`  | `10485760` (10 MB)                                 | STT upload size limit                    |
+| `VECTOR_STORE_PROVIDER`   | `pgvector`                                         | `pgvector` \| `mock` \| `milvus` (see Vector Store) |
+| `MILVUS_URI`              | `http://localhost:19530`                           | Milvus endpoint (when provider = milvus) |
+| `MILVUS_TOKEN`            | ``                                                 | Milvus API token                         |
+| `MILVUS_COLLECTION`       | `memories`                                         | Milvus collection name                   |
+| `MILVUS_DIM`              | `768`                                              | Must match `EMBEDDING_DIM`               |
 | `WORKER_ENABLED`          | `true`                                             | Start background worker in lifespan       |
 | `DEMO_MODE`               | `true`                                             | Enable one-click demo bootstrap           |
 | `DEMO_USER_EMAIL`         | `demo@aifriend-demo.dev`                           | Demo identity                             |
 
 Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
-`ANTHROPIC_API_KEY`, `GOOGLE_BASE_URL`, `GOOGLE_API_KEY`.
+`ANTHROPIC_API_KEY`, `GOOGLE_BASE_URL`, `GOOGLE_API_KEY` (also used by
+`STT_PROVIDER=google`), `STT_API_KEY`.
 
 ---
 
@@ -522,7 +668,9 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
 - Ownership checks: conversation endpoints 404 for foreign ids; memory patch/delete enforce
   ownership; data-wipe deletes only the caller's rows.
 - Rate limiting: per-client sliding window (in-memory) over all API endpoints.
-- Child-channel guardrails in `send_message` for protected topics.
+- Audio privacy: audio is user data — uploads are size/format-limited before reaching any
+  provider, nothing is persisted, audio contents and transcripts are never logged, and no
+  filesystem paths are exposed.
 - Passwords are never returned; tokens are bearer-only; no secrets exist in the repository
   (`.env.example` only).
 
@@ -533,8 +681,14 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
 - **One container, one process**: migrations, API, and worker share the container and the
   lifespan; operations are trivial (`docker compose up`). Worker scale-out is a planned
   evolution, not today's constraint.
-- **Echo + hash defaults**: out of the box the stack runs fully offline — `LLM_PROVIDER=echo`
-  and `EMBEDDING_PROVIDER=hash` — which powers the demo and the test suite without API keys.
+- **Hash + offline defaults**: the embedder defaults to the deterministic local `hash`
+  provider (`EMBEDDING_PROVIDER=hash`) so the stack runs with no keys; the LLM defaults to
+  `ollama` (or any configured provider) and tests inject a fake model via `llm_manager.set_override`.
+- **Provider seam convention**: every third-party integration (chat, embeddings, vector
+  store, STT, TTS, queue) is a small ABC + registry/factory + mock provider, selected by
+  configuration and injected via `get_*` composition roots — one pattern everywhere, so
+  swapping a provider is a `.env` change plus a provider class (see
+  `docs/modules/vector/README.md#how-to-add-a-provider-e.g.-qdrant` for the recipe).
 - **Versioned memories**: patches create `MemoryVersion` rows instead of silently mutating
   history, because a companion's memory is user-facing data.
 - **Lenient extraction parsing**: candidate memories are parsed defensively (fenced JSON,
@@ -543,7 +697,17 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
 - **Retry classification duck-tied, not import-tied**: transient-error detection works
   across SDK versions without fragile imports of library exception classes (langchain-core
   1.5 removed/relocated several exceptions; the retry layer is immune to that).
+- **Providers own their SDKs; business logic owns nothing**: the only modules that import
+  third-party SDKs (langchain in `app/llm/manager.py`, gTTS, pymilvus when
+  installed) are the provider implementations. Everything else goes through the
+  factory-selected interfaces (`LLMManager`/`LLMGateway`, `EmbeddingProvider`,
+  `VectorStore`, `STTProvider`, `TTSProvider`) and the shared `ProviderError`
+  hierarchy (`app/core/errors.py`).
 - **Sensitive memories are never used in RAG context**, only stored metadata.
+- **Voice as a modality**: STT and TTS are pure input/output wrappers around the existing
+  conversation pipeline (`app/audio/`); the conversation layer never sees provider types.
+  The gTTS provider offloads its synchronous call via `asyncio.to_thread` and writes into
+  `BytesIO`, so synthesis neither blocks the event loop nor touches disk.
 
 ---
 
@@ -560,6 +724,9 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
   maintenance step.
 - Temporary-memory expiry is a background job (up to 600s granularity), not an exact
   time-based trigger.
+- Audio: `STT_PROVIDER=openai` requires `STT_API_KEY`; gTTS needs internet access to Google
+  Translate; `mock` providers are fully offline. No streaming recognition, VAD,
+  barge-in, or diarization — deliberately out of scope for the POC.
 
 ---
 
@@ -572,6 +739,10 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
 - Fine-grained memory read/write permissions and per-memory visibility controls.
 - Conversation export; search across all memories; semantic de-duplication sweep.
 - Multi-language persona/guardrail configuration.
+- Voice orchestration endpoint composing `transcribe -> conversation -> synthesize` in one
+  call (returns `{text, audio}`), plus streaming audio playback.
+- Additional TTS/STT providers (e.g. Google Cloud TTS, OpenAI TTS, local Piper) via the
+  existing `_TTS_PROVIDERS` / `_STT_PROVIDERS` registries.
 
 ---
 
@@ -629,20 +800,29 @@ python scripts/chat_cli.py            # interactive REPL, uses http://localhost:
 
 ```bash
 docker compose up -d db               # tests need a live Postgres
-python -m pytest                      # 48 tests
+python -m pytest                      # 160 tests
 ```
 
 Design notes:
 
-- `tests/conftest.py` pins a hermetic configuration: `LLM_PROVIDER=echo`,
-  `EMBEDDING_PROVIDER=hash`, `WORKER_ENABLED=false`, high rate limits, and a dedicated
-  `aifriend_test` database (created automatically if missing via `ensure_test_db`).
+- `tests/conftest.py` pins a hermetic configuration: `EMBEDDING_PROVIDER=hash`,
+  `STT_PROVIDER=mock`, `TTS_PROVIDER=mock`, `WORKER_ENABLED=false`, high rate
+  limits, and a dedicated `aifriend_test` database (created automatically if
+  missing via `ensure_test_db`). The LLM is kept offline by injecting a fake model
+  through `llm_manager.set_override(...)`.
 - Tests drive the app through `httpx` ASGI transport (no sockets) and register real users
   per test via the register/login helpers; third-party SDKs are mocked (see
-  `test_providers.py`).
+  `test_providers.py`, `test_vector_store.py`,
+  `test_audio_providers.py`, `test_audio_api.py`).
 - Coverage spans auth, conversations (incl. the send-message pipeline, ownership, budget
-  pruning), memory CRUD/versioning/expiry, context assembly, demo bootstrap, providers,
-  and the retry machinery.
+  pruning), memory CRUD/versioning/expiry, context assembly, demo bootstrap, providers
+  (LLM manager/gateway parsing via a fake model, vector stores incl. a Milvus
+  missing-dependency path and a mock-store swap end-to-end), and the retry machinery.
+- **Audio tests** never touch external speech APIs: the gTTS call is monkeypatched inside
+  the provider test, the OpenAI STT provider is exercised against `httpx.MockTransport`,
+  and the API tests run against the offline `mock` providers. `test_audio_flow.py` proves
+  the architecture end-to-end: fake audio -> mocked STT -> existing conversation pipeline
+  (echo LLM) -> mocked TTS -> audio bytes.
 
 ---
 
@@ -657,6 +837,9 @@ Design notes:
 | JWT warning at startup                         | Set a strong `JWT_SECRET` (e.g. `python -c "import secrets; print(secrets.token_urlsafe(48))"`) |
 | 429s during tests                              | Tests already raise limits; for manual testing raise `RATE_LIMIT_PER_MINUTE` |
 | Memory search returns nothing                  | Verify embeddings: retrieve memories via API, check `memory_embeddings` rows; raise similarity threshold only if needed |
+| TTS returns 502 in dev but works in tests      | gTTS needs outbound internet (Google Translate); or switch to `TTS_PROVIDER=mock` |
+| STT returns 502                                | Set `STT_API_KEY` and `STT_BASE_URL` (OpenAI-compatible) — or for `STT_PROVIDER=google` set `GOOGLE_API_KEY` and an audio-capable `STT_MODEL`; 401 = rejected credentials |
+| STT 404 from Google                            | `STT_MODEL` not found or not audio-capable — pick a Gemini audio model (e.g. `gemini-3.1-flash-lite`) |
 
 ---
 

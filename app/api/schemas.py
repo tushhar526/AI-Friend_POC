@@ -118,3 +118,15 @@ class DemoStartResponse(BaseModel):
     token_type: str = "bearer"
     user: UserOut
     conversation_id: uuid.UUID
+
+
+class SynthesizeRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    language: str | None = Field(default=None, min_length=2, max_length=20)
+
+
+class TranscribeResponse(BaseModel):
+    transcript: str
+    language: str | None = None
+    duration: float | None = None
+    confidence: float | None = None

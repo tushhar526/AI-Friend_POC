@@ -40,5 +40,24 @@ services:
       retries: 5
       start_period: 15s
 
+  # Runs the full pytest suite against the `db` service. Build with
+  # `docker compose build test`, then `docker compose run --rm test`.
+  # Disabled by default (profile "test") so `docker compose up` stays app-only.
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    image: aifriend-test:latest
+    container_name: aifriend-test
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/aifriend_test
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["test"]
+
 volumes:
   aifriend_pgdata:

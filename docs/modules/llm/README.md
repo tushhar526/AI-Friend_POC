@@ -1,18 +1,56 @@
 # Module: `app/llm`
 
-Chat generation is delegated to **LangChain** (`init_chat_model()`): LangChain owns
-provider-specific HTTP APIs, message roles, and authentication. The project keeps a
-thin adapter gateway so services depend on one interface. Embeddings remain a
-separate, project-owned layer (offline-capable).
+Chat generation and memory extraction sit behind two seams:
+
+- **`LLMManager`** (`app/llm/manager.py`) — the composition root that builds
+  langchain chat models. This is the **only** module allowed to import
+  third-party LLM SDKs (`langchain-openai`, `langchain-anthropic`,
+  `langchain-google-genai`, `langchain-ollama`).
+- **`LLMGateway`** (`app/llm/gateway.py`) — the business-logic seam: prompt
+  composition (memory-extraction system prompt), message shaping
+  (`messages_to_langchain`), and output parsing (`clean_json_output`).
+  It never imports a third-party SDK directly.
 
 | File | Responsibility |
 |---|---|
-| `gateway.py` | `LLMGateway` adapter + `EchoGateway` (offline) + `LangChainGateway` + `get_gateway()` |
+| `manager.py` | `LLMManager` (provider → langchain model), `invoke_llm`, `llm_semaphore`, `llm_manager` |
+| `gateway.py` | `LLMGateway` / `ProviderGateway`, `get_gateway()`, `MEMORY_EXTRACTION_SYSTEM_PROMPT`, `messages_to_langchain`, `content_to_text`, `clean_json_output` |
 | `embeddings.py` | `EmbeddingProvider` ABC + `HashEmbedder` + `OpenAIEmbedder` + `GoogleEmbedder` + `get_embedder()` |
 
 ---
 
-## Chat gateway (`gateway.py`)
+## Provider selection (`LLMManager`)
+
+`LLM_PROVIDER` accepts: **`openai` | `anthropic` | `google` | `ollama`**.
+The legacy LangChain identifier `google_genai` is no longer supported — use
+`google`. Unknown names raise `ValueError` listing the valid ones.
+
+`LLMManager.get_model(provider=None, api_key=None)`:
+
+- `openai` → `ChatOpenAI(model, temperature, openai_api_key, openai_api_base)`
+- `anthropic` → `ChatAnthropic(model, temperature, anthropic_api_key, anthropic_api_base)`
+- `google` → `ChatGoogleGenerativeAI(model, temperature, google_api_key)`
+- `ollama` → `ChatOllama(model=OLLAMA_MODEL, base_url=OLLAMA_BASE_URL)` (no key)
+
+`provider=None` falls back to `settings.llm_provider`. `api_key` overrides the
+setting when provided (used by per-user key injection).
+
+### Concurrency
+
+All LLM invocations flow through `invoke_llm(chain, payload, max_tokens=None)`,
+which acquires the process-wide `asyncio.Semaphore` (`llm_semaphore`, sized by
+`LLM_CONCURRENCY_LIMIT`). `max_tokens` is applied via `model.bind(...)`, mapped
+to the vendor-specific keyword (OpenAI/Anthropic `max_tokens`, Google
+`max_output_tokens`, Ollama `num_predict`) so the value is owned by the caller,
+not a vendor default.
+
+### Override (tests / DI)
+
+`llm_manager.set_override(model)` injects a fake model; `get_model` returns it
+for any provider, and `clear_override()` resets to real providers. Tests use
+this — there is no production "echo" provider anymore.
+
+## Gateway (`gateway.py`)
 
 `LLMGateway` exposes two async methods:
 
@@ -20,109 +58,50 @@ separate, project-owned layer (offline-capable).
 - `extract_memories(conversation_text, max_tokens) -> str` — raw JSON for the
   memory extraction prompt (parsed by `app/memory/extraction.py`).
 
-### `get_gateway()` — cached singleton
+`get_gateway()` (cached) returns `ProviderGateway()` which delegates to
+`llm_manager`. `ProviderGateway` owns all prompting/parsing:
+
+- `complete_chat` → `invoke_llm(model, messages, max_tokens=<caller>)` at
+  temperature `llm_temperature`.
+- `extract_memories` → calls `invoke_llm` at temperature 0.2 with the
+  `MEMORY_EXTRACTION_SYSTEM_PROMPT`, then strips markdown fences/commentary
+  (`clean_json_output`); invalid output degrades to `"[]"` with a warning.
+
+## Configuration (`LLM_*` in `.env`)
 
 ```
-settings.llm_provider == "echo"  ->  EchoGateway (offline stub, no LangChain)
-otherwise                        ->  LangChainGateway(init_chat_model(...))
-```
-
-`init_chat_model` is called with the project config:
-
-```python
-init_chat_model(
-    model=settings.llm_model,
-    model_provider=settings.llm_provider,   # LangChain identifier, passed through unchanged
-    api_key=<per-provider key from settings>,
-    temperature=settings.llm_temperature,
-    max_tokens=settings.llm_max_tokens,
-    base_url=<provider base URL if configured>,
-)
-```
-
-`LLM_PROVIDER` **is** a LangChain provider identifier (`google_genai` for the
-Google Gemini integration, `openai`, `anthropic`) — there is no project-level
-alias mapping; the value is passed straight to `init_chat_model`. The **model
-name is passed through unchanged** — `LLM_MODEL` is the actual Gemini model ID
-(e.g. `gemini-3.1-flash-lite`), never concatenated with the provider prefix.
-A missing API key raises a `RuntimeError` naming the env var to set.
-
-### `EchoGateway` (default, offline)
-
-- `complete_chat` → `"You said: <last user message>"` — deterministic, for
-  tests and demos.
-- `extract_memories` → returns one semantic memory
-  (`"My favorite color is blue"`) whenever the text contains the word
-  "remember", else an empty array. Keeps the memory pipeline testable with
-  zero network.
-
-### `LangChainGateway`
-
-- Converts project message dicts (`role`/`content`) to LangChain messages:
-  `system -> SystemMessage`, `user -> HumanMessage`, `ai`/`assistant -> AIMessage`
-  (`messages_to_langchain`).
-- Calls `await model.ainvoke(...)`; `max_tokens` and the extraction temperature
-  (0.2) are applied via `model.bind(...)`.
-- Memory extraction strips markdown fences / commentary (`clean_json_output`)
-  and validates the result parses as JSON before returning; invalid output
-  degrades to `"[]"` with a warning. The extraction system prompt
-  (`MEMORY_EXTRACTION_SYSTEM_PROMPT`) is unchanged.
-
-### Configuration (`LLM_*` in `.env`)
-
-```
-LLM_PROVIDER=google_genai        # echo | google_genai | openai | anthropic
+LLM_PROVIDER=ollama        # openai | anthropic | google | ollama
 LLM_MODEL=gemini-3.1-flash-lite
 LLM_TEMPERATURE=0.7
 LLM_MAX_TOKENS=512
-GOOGLE_API_KEY=...               # used when provider is google_genai
-LLM_API_KEY=...                  # openai / OpenAI-compatible endpoints
-ANTHROPIC_API_KEY=...            # anthropic
+LLM_CONCURRENCY_LIMIT=8
+GOOGLE_API_KEY=...         # google (+ google embeddings/STT)
+GOOGLE_BASE_URL=...        # optional google base URL
+LLM_API_KEY=...            # openai / OpenAI-compatible endpoints
+LLM_BASE_URL=...           # OpenAI-compatible base URL
+ANTHROPIC_API_KEY=...      # anthropic
+ANTHROPIC_BASE_URL=...     # anthropic
+OLLAMA_MODEL=llama3.1      # ollama
+OLLAMA_BASE_URL=http://localhost:11434
 ```
-
-`LLM_BASE_URL` / `ANTHROPIC_BASE_URL` are forwarded to LangChain as `base_url`
-(OpenAI-compatible servers). No API keys are hardcoded or logged; model errors
-are logged with provider/model/operation context only.
-
-### Resilience
-
-All outbound calls (`ainvoke`, embedding HTTP requests) run through
-`app/core/retry.py`: transient failures (DNS hiccups, dropped connections,
-timeouts, 429/5xx) are retried with exponential backoff + jitter
-(`RETRY_ATTEMPTS`, `RETRY_BASE_DELAY`). Configuration errors are never retried.
-
----
 
 ## Embeddings (`embeddings.py`)
 
-`EmbeddingProvider.embed(texts: list[str]) -> list[list[float]]` — independent
-of chat, unchanged by the LangChain migration.
+`EmbeddingProvider.embed(texts) -> list[list[float]]` — unchanged by this
+refactor, already abstract (ABC + `HashEmbedder`/`OpenAIEmbedder`/
+`GoogleEmbedder` + `get_embedder`). HTTP failures map to `EmbeddingError`
+(a `ProviderError`).
 
-### `HashEmbedder` (default, offline, deterministic)
+## Why no SDK-free providers anymore
 
-- 768-dimensional (must match the `vector(768)` column).
-- Features: word tokens (weight 3) + character bigrams/trigrams (weight 1),
-  each SHA-256-hashed into ±1 contributions at 4 positions, L2-normalized.
-- Deterministic across runs/processes → deduplication and tests are stable.
-- Lexical, not semantic: synonym/paraphrase queries need a real embedder
-  (`openai`/`google`) or a tuned `MEMORY_RETRIEVAL_THRESHOLD`.
-
-### `OpenAIEmbedder` / `GoogleEmbedder`
-
-- OpenAI: `POST ${LLM_BASE_URL}/embeddings`, model `EMBEDDING_MODEL`,
-  `dimensions = EMBEDDING_DIM`.
-- Google: `models/{model}:batchEmbedContents` with
-  `outputDimensionality = EMBEDDING_DIM`, key via `GOOGLE_API_KEY`.
-
-### Singleton
-
-`get_embedder()` selects via `EMBEDDING_PROVIDER` (`hash` | `openai` | `google`).
-
----
+The earlier per-vendor httpx providers and the `echo` stub were removed in
+favor of langchain's maintained vendor integrations. The SDK boundary is still
+enforced (confined to `app/llm/manager.py`); the rest of the codebase depends
+only on `LLMManager` / `LLMGateway`.
 
 ## Extension notes
 
-- Streaming, provider failover, and tool calls come from LangChain for free on
-  the chat side.
-- Voice phases reuse the same gateway interface ("same LLM abstraction" per the
-  original architecture).
+- The only entry points are `get_gateway()` and `llm_manager`, mirroring
+  `app/audio` and `app/vector` — one pattern across the codebase.
+- Streaming, failover, and tool calls are langchain concerns; the gateway
+  interface stays string-in/string-out.

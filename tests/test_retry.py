@@ -6,10 +6,8 @@ import pytest
 
 from app.core.retry import is_transient_error, with_retry
 from app.llm.embeddings import GoogleEmbedder, OpenAIEmbedder
-from app.llm.gateway import LangChainGateway
-from langchain_core.messages import AIMessage
 
-from tests.test_providers import _mock_model, _settings
+from tests.test_providers import _settings
 
 
 # --- retry manager ----------------------------------------------------------
@@ -116,34 +114,15 @@ async def test_openai_embedder_retries_server_error_response():
 
 
 async def test_embedder_does_not_retry_configuration_errors():
+    from app.core.errors import EmbeddingError
+
     settings = _settings(llm_api_key="", retry_attempts=3, retry_base_delay=0.01)
-    with pytest.raises(RuntimeError, match="LLM_API_KEY"):
+    with pytest.raises(EmbeddingError, match="LLM_API_KEY"):
         await OpenAIEmbedder(settings).embed(["a"])
 
 
 # --- gateway retry ----------------------------------------------------------
 
-
-async def test_langchain_gateway_retries_transient_ainvoke_failure():
-    model = _mock_model()
-    model.ainvoke = AsyncMock(
-        side_effect=[httpx.ConnectError("boom"), AIMessage(content="recovered")]
-    )
-    gw = LangChainGateway(model, settings=_settings(retry_attempts=3, retry_base_delay=0.01))
-    assert await gw.complete_chat([{"role": "user", "content": "hello"}]) == "recovered"
-    assert model.ainvoke.await_count == 2
-
-
-async def test_langchain_gateway_extract_memories_retries():
-    model = _mock_model()
-    model.ainvoke = AsyncMock(
-        side_effect=[
-            httpx.ReadTimeout("slow"),
-            AIMessage(content='[{"content": "x", "type": "semantic"}]'),
-        ]
-    )
-    gw = LangChainGateway(model, settings=_settings(retry_attempts=3, retry_base_delay=0.01))
-    assert json.loads(await gw.extract_memories("conversation")) == [
-        {"content": "x", "type": "semantic"}
-    ]
-    assert model.ainvoke.await_count == 2
+# Note: the gateway no longer retries internally — transient retries are owned
+# by the langchain provider (configured in each SDK). The embedder retry path
+# above still exercises `with_retry` directly.

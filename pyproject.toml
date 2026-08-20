@@ -21,12 +21,22 @@ dependencies = [
     "langchain-google-genai>=4.3",
     "langchain-openai>=1.5",
     "langchain-anthropic>=1.5",
+    "langchain-ollama>=0.2",
+    "gTTS>=2.5",
+    "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.24",
+]
+voice = [
+    "sounddevice>=0.4.6",
+    "numpy>=1.26",
+]
+milvus = [
+    "pymilvus>=2.4",
 ]
 
 [build-system]

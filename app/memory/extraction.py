@@ -11,6 +11,8 @@ from app.db import repositories as repo
 from app.db.models import ConversationTurn
 from app.llm.embeddings import get_embedder
 from app.llm.gateway import get_gateway
+from app.vector.base import VectorRecord
+from app.vector.factory import get_vector_store
 
 logger = logging.getLogger("app.memory")
 
@@ -116,6 +118,7 @@ async def process_memory_job(session, conversation_id, turn_ids: list[str]) -> d
         return {"created": 0, "skipped": 0}
 
     embedder = get_embedder()
+    store = get_vector_store(session)
     created = skipped = 0
     turns_by_speaker = {turn.speaker: turn.id for turn in turns}
     for candidate in candidates:
@@ -123,10 +126,12 @@ async def process_memory_job(session, conversation_id, turn_ids: list[str]) -> d
             skipped += 1
             continue
         embedding = (await embedder.embed([candidate.content]))[0]
-        duplicate = await repo.find_similar_memory(
-            session, conversation.user_id, embedding, settings.memory_dedup_threshold
+        duplicate = await store.search(
+            embedding,
+            top_k=1,
+            filters={"user_id": str(conversation.user_id)},
         )
-        if duplicate is not None:
+        if duplicate and duplicate[0].score >= settings.memory_dedup_threshold:
             skipped += 1
             continue
         valid_until = _temporary_expiry(candidate.valid_until) if candidate.type == "temporary" else None
@@ -144,6 +149,17 @@ async def process_memory_job(session, conversation_id, turn_ids: list[str]) -> d
             or turns_by_speaker.get("user")
             or turns[-1].id,
         )
-        await repo.upsert_embedding(session, memory.id, embedding, embedder.name)
+        await store.upsert(
+            [
+                VectorRecord(
+                    id=str(memory.id),
+                    vector=embedding,
+                    metadata={
+                        "model": embedder.name,
+                        "user_id": str(conversation.user_id),
+                    },
+                )
+            ]
+        )
         created += 1
     return {"created": created, "skipped": skipped}

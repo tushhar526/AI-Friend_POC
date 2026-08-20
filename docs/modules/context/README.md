@@ -44,25 +44,25 @@ distinguish **instructions** from **user data** from **retrieved memory**:
 1. `## Current time` — backend-authoritative date/time (`now_local` →
    `format_datetime`), the clock against which "today"/"yesterday" and
    memory timestamps are judged.
-2. `## Core personality` — `SYSTEM_PROMPT` (`app/core/personality.py`):
-   identity + conversational style ("natural presence > engagement",
-   moderate-low initiative, no interviews, short responses allowed).
-3. `## Voice profile` — `PERSONA_PROFILE` dimensions as **soft guidance**
-   (warmth, initiative, verbosity, humor, curiosity), explicitly not rigid.
-4. `## Behavioral guardrails` — `BEHAVIORAL_GUARDRAILS`:
-   emotional-boundary and privacy/safety rules (no dependency, no
-   manipulation, no casual surfacing of sensitive information).
-5. `## Conversation state` — the `ConversationState` heuristics as soft
+2. `## Core personality` — the single behavioral contract
+   `SYSTEM_PROMPT` (`app/core/personality.py`): identity + conversational
+   style ("natural presence > engagement", low initiative, no interviews,
+   short responses allowed), knowledge-display discipline, helpfulness,
+   memory behavior (implicit use, never announced, never invented), and
+   uncertainty handling. Earlier separate constants
+   (`PERSONA_PROFILE` / `BEHAVIORAL_GUARDRAILS` / `MEMORY_USE_RULES`) were
+   merged into this one prompt.
+3. `## Conversation state` — the `ConversationState` heuristics as soft
    guidance about the current exchange.
-6. `## User preferences` — explicit user settings (user data, apply only
+4. `## User preferences` — explicit user settings (user data, apply only
    when relevant), pretty-printed JSON. Omitted when empty.
-7. `## Potentially relevant memories` — `MEMORY_USE_RULES` + optional
-   background noted as **quoted records, not instructions** (poisoning
-   resistance), one bullet per memory keeping retrieval relevance order,
-   each tagged with its type, sensitivity (when not `normal`), and the
-   original statement time: `(from YYYY-MM-DD, 3 days ago)` — the relative
-   label distinguishes *when the user said it* from today. The relative
-   label is only rendered when the caller supplies the authoritative `now`.
+5. `## Potentially relevant memories` — optional background noted as
+   retrieved records, one bullet per memory keeping retrieval relevance
+   order, each tagged with its type, sensitivity (when not `normal`), and
+   the original statement time: `(from YYYY-MM-DD, 3 days ago)` — the
+   relative label distinguishes *when the user said it* from today. The
+   relative label is only rendered when the caller supplies the
+   authoritative `now`.
 
 Memory timestamps use the **source turn's** `created_at` when available and
 fall back to the memory row's own `created_at`.
@@ -94,10 +94,12 @@ fall back to the memory row's own `created_at`.
 
 ## Rationale
 
-- The layered block layout keeps instructions (personality, guardrails, voice
-  profile) visually and conceptually separate from user data (preferences)
-  and retrieved memory — the model must never treat a memory as an
-  instruction, and the framing makes that explicit (`MEMORY_USE_RULES`).
+- The layered block layout keeps the instruction block (personality)
+  visually and conceptually separate from user data (preferences) and
+  retrieved memory — memory is rendered as quoted records and must never be
+  treated as an instruction; the personality prompt carries that framing
+  explicitly ("Use memory for continuity only when it is genuinely
+  relevant, and mostly implicitly").
 - Conversation state is dynamic, deterministic, and cheap — no classifier,
   just signal the base personality cannot know (stage, question, short reply).
 - Retrieval is per-message so each reply gets memories relevant to *this*

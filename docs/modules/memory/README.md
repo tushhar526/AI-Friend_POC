@@ -7,7 +7,7 @@ with version history.
 | File | Responsibility |
 |---|---|
 | `extraction.py` | Async write pipeline: LLM extraction → parse → filter → dedup → store |
-| `retrieval.py` | Query-time pipeline: embed → pgvector + metadata → top-k |
+| `retrieval.py` | Query-time pipeline: embed → vector store + re-validation → rerank |
 | `service.py` | HTTP-facing operations: list, patch (versioned), delete, ownership |
 
 ---
@@ -26,9 +26,9 @@ Sensitivity levels: `normal`, `personal`, `sensitive` (`VALID_SENSITIVITY`).
 ```
 turns (user+ai) → LLM extraction prompt → JSON parse (_parse_candidates)
 → confidence filter (MIN_CONFIDENCE = 0.4)
-→ embed candidate → find_similar_memory (dedup ≥ MEMORY_DEDUP_THRESHOLD = 0.92)
+→ embed candidate → vector-store dedup (score ≥ MEMORY_DEDUP_THRESHOLD = 0.92)
 → temporary expiry (valid_until or now+30d for type='temporary')
-→ insert memories row + memory_embeddings row (provenance FKs)
+→ insert memories row + vector-store upsert (provenance FKs)
 ```
 
 Key functions:
@@ -56,16 +56,22 @@ confidence is dropped, and extraction errors degrade silently.
 
 1. Empty query → `[]`.
 2. Embed the query (`app/llm/embeddings`).
-3. `repo.retrieve_similar_memories`:
-   - SQL: HNSW cosine distance, ordered, limit `top_k × 3`,
-   - filters: `status = 'active'`, temporal validity
-     (`valid_from ≤ now`, `valid_until ≥ now` or null),
+3. `vector_store.search(...)` (see `app/vector`): candidate ids + similarity
+   scores, filters `{user_id, include_sensitive}`.
+4. Fetch `Memory` rows by id (`repo.get_memories_by_ids`) and re-validate on
+   the rows (defense in depth):
+   - ownership matches `user_id`, `status = 'active'`,
+   - temporal validity (`valid_from ≤ now`, `valid_until ≥ now` or null),
    - `sensitivity != 'sensitive'` unless `include_sensitive=True`
-     (sensitive memories are stored but never casually surfaced),
-   - rerank `score = 0.7 × similarity + 0.3 × confidence`, keep
-     `similarity ≥ MEMORY_RETRIEVAL_THRESHOLD` (0.35), return top-k.
-4. Returns the `Memory` list; caller (`app/context`) injects them into the
+     (sensitive memories are stored but never casually surfaced).
+5. Keep `similarity ≥ MEMORY_RETRIEVAL_THRESHOLD` (0.35), rerank
+   `score = 0.7 × similarity + 0.3 × confidence`, return the top-k.
+6. Returns the `Memory` list; caller (`app/context`) injects them into the
    system message.
+
+The default provider is Postgres/pgvector (embeddings in `memory_embeddings`,
+HNSW cosine index), but the pipeline is identical for `mock` or `milvus` —
+see `docs/modules/vector/README.md`.
 
 Policy notes: retrieval is *not* "dump the memory store" — if nothing clears
 the threshold, nothing is retrieved; memory existing in the DB does not mean
@@ -81,11 +87,12 @@ it gets mentioned.
 - `patch_memory(session, user_id, memory_id, updates)`:
   - if `content` changes → snapshot the old state into `memory_versions`
     (`reason='user_edit'`) first, then apply fields,
-  - re-embeds the new content (embedder singleton),
+  - re-embeds the new content and `upsert`s the vector (vector-store
+    singleton),
   - flushes + refreshes (refresh matters: `updated_at` is DB-generated and
     reading it outside the greenlet context otherwise errors).
 - `delete_memory(session, user_id, memory_id) -> bool` — hard delete;
-  embeddings/versions cascade.
+  removes the vector too (`store.delete`; Postgres cascades as backstop).
 
 ---
 

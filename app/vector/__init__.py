@@ -1,0 +1,1 @@
+"""Vector store package. See app/vector/base.py for the interface."""
