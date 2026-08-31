@@ -58,3 +58,15 @@ class ProviderAuthenticationError(AudioError):
     """The provider rejected the configured credentials."""
 
     status_code = 502
+
+
+class InvalidVoiceReferenceError(AudioError):
+    """The provided voice reference audio is invalid or unsupported."""
+
+    status_code = 400
+
+
+class UnsupportedVoiceError(AudioError):
+    """The requested voice is not supported by the TTS provider."""
+
+    status_code = 400

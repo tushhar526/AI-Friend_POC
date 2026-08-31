@@ -1,7 +1,7 @@
 """Audio provider abstractions.
 
 The application depends only on these interfaces plus the result types below.
-Concrete providers (gTTS, OpenAI-compatible STT, mocks) live in
+Concrete providers (Coqui, OpenAI-compatible STT, mocks) live in
 `app.audio.providers` and are selected through configuration.
 
 Application-level operations:
@@ -66,9 +66,15 @@ class TTSProvider(ABC):
         text: str,
         *,
         language: str | None = None,
+        voice: str | None = None,
+        voice_reference: bytes | None = None,
     ) -> TTSResult:
         """Turn text into audio bytes.
 
         `language` optionally overrides the configured default language.
+        `voice` optionally selects a specific voice (predefined or cloned).
+        `voice_reference` optionally provides a reference audio sample for
+        voice cloning (e.g., XTTS-v2, Kyutai Pocket TTS). When provided, the
+        provider should use it to condition the synthesized voice.
         """
         raise NotImplementedError

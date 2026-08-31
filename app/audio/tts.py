@@ -1,13 +1,17 @@
 """Text-to-speech provider registry (mirrors app/llm/embeddings.py)."""
 
 from app.audio.base import TTSProvider
-from app.audio.providers.gtts_tts import GTTSProvider
+from app.audio.providers.coqui_tts import CoquiTTSProvider
+from app.audio.providers.elevenlabs_tts import ElevenLabsTTSProvider
+from app.audio.providers.kyutai_tts import KyutaiTTSProvider
 from app.audio.providers.mock_tts import MockTTSProvider
 from app.core.config import Settings, get_settings
 
 _TTS_PROVIDERS: dict[str, type[TTSProvider]] = {
     "mock": MockTTSProvider,
-    "gtts": GTTSProvider,
+    "coqui": CoquiTTSProvider,
+    "11labs": ElevenLabsTTSProvider,
+    "kyutai": KyutaiTTSProvider,
 }
 
 _tts_provider: TTSProvider | None = None

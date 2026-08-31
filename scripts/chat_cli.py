@@ -94,7 +94,10 @@ def _record_until_enter() -> bytes:
 
 
 def _play_audio(audio_bytes: bytes, suffix: str) -> None:
-    """Play audio on Windows via MCI (works for WAV and MP3, no extra deps)."""
+    """Play audio on Windows via MCI (works for WAV and MP3, no extra deps).
+
+    Retries a few times if the device is busy (MCI error 277).
+    """
     if os.name != "nt":
         print("  (audio playback is only supported on Windows)")
         return
@@ -105,10 +108,20 @@ def _play_audio(audio_bytes: bytes, suffix: str) -> None:
         mci = ctypes.windll.winmm.mciSendStringW
         alias = "aifriend_clip"
         media_type = "waveaudio" if suffix == ".wav" else "mpegvideo"
-        result = mci(f'open "{path}" type {media_type} alias {alias}', None, 0, None)
-        if result:
-            raise RuntimeError(f"could not open audio for playback (MCI error {result})")
-        mci(f"play {alias} wait", None, 0, None)
+        # Retry on MCI 277 (device not ready) - usually means previous play hasn't released
+        for attempt in range(3):
+            result = mci(f'open "{path}" type {media_type} alias {alias}', None, 0, None)
+            if result:
+                raise RuntimeError(f"could not open audio for playback (MCI error {result})")
+            result = mci(f"play {alias} wait", None, 0, None)
+            if result == 277 and attempt < 2:
+                # Device busy, close and retry
+                mci(f"close {alias}", None, 0, None)
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            if result:
+                raise RuntimeError(f"could not play audio (MCI error {result})")
+            break
         mci(f"close {alias}", None, 0, None)
     finally:
         try:
@@ -144,13 +157,16 @@ def _voice_capture(client: httpx.Client, headers: dict, language: str | None) ->
     return res.json()["transcript"]
 
 
-def _speak(client: httpx.Client, headers: dict, text: str, language: str | None) -> None:
+def _speak(client: httpx.Client, headers: dict, text: str, language: str | None, voice: str | None) -> None:
+    payload: dict = {"text": text, "language": language}
+    if voice:
+        payload["voice"] = voice
     try:
         res = _call(
             client,
             "POST",
             "/api/v1/audio/synthesize",
-            json={"text": text, "language": language},
+            json=payload,
             headers=headers,
         )
         res.raise_for_status()
@@ -158,7 +174,47 @@ def _speak(client: httpx.Client, headers: dict, text: str, language: str | None)
         print(f"(could not synthesize speech: {exc})")
         return
     print("  (playing reply)")
-    _play_audio(res.content, ".mp3")
+    _play_audio(res.content, ".wav")
+
+
+def _list_voices(client: httpx.Client, headers: dict) -> list[dict]:
+    """Fetch available TTS voices from the server."""
+    try:
+        res = _call(client, "GET", "/api/v1/audio/voices", headers=headers)
+        res.raise_for_status()
+        return res.json().get("voices", [])
+    except Exception as exc:
+        print(f"(could not list voices: {exc})")
+        return []
+
+
+def _upload_voice(client: httpx.Client, headers: dict, name: str, path: str) -> bool:
+    """Upload a local audio file as a reusable voice reference."""
+    if not os.path.isfile(path):
+        print(f"(file not found: {path})")
+        return False
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        print(f"(could not read file: {exc})")
+        return False
+    try:
+        res = _call(
+            client,
+            "POST",
+            "/api/v1/audio/voices",
+            files={"audio": (os.path.basename(path), data, "audio/wav")},
+            data={"name": name},
+            headers=headers,
+        )
+        res.raise_for_status()
+        stored = res.json().get("voice", {})
+        print(f"  stored voice '{stored.get('id', name)}' as {stored.get('ref_file', '')}")
+        return True
+    except Exception as exc:
+        print(f"(could not upload voice: {exc})")
+        return False
 
 
 # --- session -----------------------------------------------------------------
@@ -218,12 +274,15 @@ def main() -> None:
 
         headers = _auth(token)
         voice_mode = args.voice
+        voice = None
         last_reply = None
         print(
-            "commands: /memories, /history, /quit; modes: /voice, /text, "
+            "commands: /memories, /history, /voices, /setvoice <name>, "
+            "/uploadvoice <name> <file>, /quit; modes: /voice, /text, "
             "(/speak replays the last reply)"
         )
         print(f"mode: {'voice' if voice_mode else 'text'}")
+        print(f"tts voice: {voice or '(server default)'}")
 
         while True:
             try:
@@ -255,9 +314,39 @@ def main() -> None:
                 continue
             if content == "/speak":
                 if last_reply:
-                    _speak(client, headers, last_reply, args.speech_language)
+                    _speak(client, headers, last_reply, args.speech_language, voice)
                 else:
                     print("no reply to replay yet")
+                continue
+            if content == "/voices":
+                for v in _list_voices(client, headers):
+                    marker = " [current]" if v.get("id") == voice else ""
+                    print(f"  {v.get('id'):<16} {v.get('type',''):<10}{marker}")
+                continue
+            if content.startswith("/setvoice"):
+                parts = content.split()
+                if len(parts) < 2:
+                    print("usage: /setvoice <name>   (see /voices for names)")
+                    continue
+                name = parts[1].strip().lower()
+                available = {v.get("id") for v in _list_voices(client, headers)}
+                if available and name not in available:
+                    print(f"  voice '{name}' not available. See /voices.")
+                    print(f"  available: {', '.join(sorted(available))}")
+                    continue
+                voice = name
+                print(f"  tts voice set to '{voice}'")
+                if last_reply:
+                    _speak(client, headers, last_reply, args.speech_language, voice)
+                continue
+            if content.startswith("/uploadvoice"):
+                parts = content.split()
+                if len(parts) < 3:
+                    print("usage: /uploadvoice <name> <path-to-audio-file>")
+                    continue
+                if _upload_voice(client, headers, parts[1], parts[2]):
+                    voice = parts[1].strip().lower()
+                    print(f"  tts voice set to '{voice}'")
                 continue
             if content.startswith("/"):
                 _handle_command(client, headers, conversation_id, content)
@@ -278,7 +367,7 @@ def main() -> None:
                     suffix = f"  [memories: {', '.join(memory_ids)}]" if memory_ids else ""
                     print(f"ai> {last_reply}{suffix}")
                     if voice_mode and last_reply:
-                        _speak(client, headers, last_reply, args.speech_language)
+                        _speak(client, headers, last_reply, args.speech_language, voice)
                     break
                 except Exception as exc:
                     print(f"error: {exc}  (the session is still open - try again)")

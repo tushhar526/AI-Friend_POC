@@ -201,7 +201,7 @@ AI-Friend/P.O.C/
 │   │   ├── service.py              # transcribe_audio / synthesize_speech
 │   │   ├── validation.py           # upload validation + format sniffing
 │   │   ├── exceptions.py           # audio error hierarchy
-│   │   └── providers/              # mock | openai STT, mock | gtts TTS
+│   │   └── providers/              # mock | openai STT, mock | coqui TTS
 │   ├── memory/
 │   │   ├── extraction.py           # LLM-driven memory extraction
 │   │   ├── retrieval.py            # RAG retrieval helpers
@@ -489,11 +489,13 @@ One registry per modality (mirroring `app/llm/embeddings.py`), selected via conf
 | STT      | `openai` | OpenAI-compatible `POST {STT_BASE_URL}/audio/transcriptions` (multipart), retried via `with_retry`; 401 -> authentication error |
 | STT      | `google` | Gemini `:generateContent` with inline audio; model from `STT_MODEL`, key from `GOOGLE_API_KEY`; 401/403 -> authentication error |
 | TTS      | `mock`   | Deterministic offline stub                                    |
-| TTS      | `gtts`   | gTTS (Google Translate TTS, **no API key**, requires internet) |
+| TTS      | `coqui`  | Local Coqui neural TTS (no API key, no internet at runtime); model from `TTS_MODEL`, device from `TTS_DEVICE` |
 
-- The gTTS provider is the only module that imports gTTS. Its synchronous call runs via
-  `asyncio.to_thread` (never blocking the event loop) and writes into an in-memory
-  `BytesIO` — **no audio is ever written to disk**.
+- The Coqui provider is the only module that imports `TTS`. Its synchronous
+  load/inference runs via `asyncio.to_thread` (never blocking the event loop), the
+  model is loaded lazily on first use and reused afterwards, and the waveform is
+  encoded in-memory as WAV — **no audio is ever written to disk**. Concurrent
+  synthesis is serialized behind an `asyncio.Lock` so a local model is not thrashed.
 - `get_stt_provider()` / `get_tts_provider()` are the single factory points; unknown
   providers raise `ValueError` listing the valid names, exactly like the LLM/embedding
   registries.
@@ -506,7 +508,7 @@ One registry per modality (mirroring `app/llm/embeddings.py`), selected via conf
 | Method | Path                          | Request                        | Response                              |
 | ------ | ----------------------------- | ------------------------------ | ------------------------------------- |
 | POST   | `/api/v1/audio/transcribe`    | multipart: `audio` file (+ optional `language` form field) | JSON `TranscribeResponse` |
-| POST   | `/api/v1/audio/synthesize`    | JSON `{"text": ..., "language": ...}` | audio bytes with correct `Content-Type` (e.g. `audio/mpeg`) |
+| POST   | `/api/v1/audio/synthesize`    | JSON `{"text": ..., "language": ...}` | audio bytes with correct `Content-Type` (e.g. `audio/wav` from Coqui, `audio/mpeg` from mock) |
 
 Upload validation (`app/audio/validation.py`): empty payloads (400), size over
 `AUDIO_MAX_UPLOAD_BYTES` (413, enforced while reading), and unknown formats (415) are
@@ -515,12 +517,41 @@ magic bytes (RIFF/WAVE, OggS, ID3/MPEG frames, EBML, ftyp) are sniffed first, wi
 declared type used only as a fallback. Both endpoints require auth and are rate-limited per
 user.
 
-### gTTS setup
+### Coqui TTS setup
 
-`TTS_PROVIDER=gtts` (default) synthesizes via Google Translate's servers — no key needed.
-`TTS_LANGUAGE` sets the default language (ISO 639-1, e.g. `en`, `hi`); requests can
-override it per call. Because audio (both uploads and synthesized output) is user data,
-nothing is persisted, transcripts are not logged, and the privacy note below applies.
+`TTS_PROVIDER=coqui` (default) synthesizes fully locally — no API key and no internet at
+runtime. One-time setup:
+
+```
+pip install ".[coqui]"        # or: uv sync --extra coqui
+```
+
+This installs the maintained `coqui-tts` fork (import name stays `TTS`) including torch —
+expect roughly 2 GB of disk with CPU wheels. On first synthesis the model named by
+`TTS_MODEL` (default `tts_models/en/vits/vits`) is downloaded from the Coqui model zoo and
+cached on disk; afterwards everything runs offline.
+
+Configuration:
+
+- `TTS_MODEL` — any model-zoo name; switching models is a `.env` edit only. Multilingual
+  models receive `TTS_LANGUAGE` / per-request `language`; single-language models ignore it.
+- `TTS_DEVICE` — `cpu` (safe default), `cuda`, or `auto` (CUDA when torch reports it,
+  otherwise CPU; GPU is never a hard requirement).
+- `TTS_SPEAKER` — optional speaker id for multi-speaker models.
+- `TTS_OUTPUT_FORMAT` — only `wav` (16-bit mono PCM) is produced today; validated at
+  provider construction.
+
+The model loads lazily on the first request (not at app startup) and is reused forever;
+synthesis runs on a worker thread and concurrent requests queue behind a lock rather than
+overloading the local model. First-request latency includes model load + potential
+download; later requests are inference-only. Because audio (both uploads and synthesized
+output) is user data, nothing is persisted, transcripts are not logged, and the privacy
+note below applies.
+
+### Mock TTS
+
+`TTS_PROVIDER=mock` returns deterministic fake bytes with zero dependencies — used for
+tests, CI, and offline development (it is what `tests/conftest.py` pins).
 
 ### Google Gemini STT setup
 
@@ -539,7 +570,7 @@ edit only; any Gemini model with audio input support works. Invalid keys return 
 `ProviderAuthenticationError` (not retried); transient failures (429/5xx) are retried via
 `with_retry`, and errors surface as 502 `SpeechToTextError` from the API.
 
-### Replacing gTTS later
+### Replacing Coqui (or adding another TTS) later
 
 Add a class implementing `TTSProvider` in `app/audio/providers/`, register it in
 `_TTS_PROVIDERS` in `app/audio/tts.py`, and set `TTS_PROVIDER` — nothing else changes.
@@ -550,10 +581,10 @@ providers via `_STT_PROVIDERS`. [Planned: a voice orchestration endpoint that co
 ### Privacy
 
 Audio uploads and generated speech may leave the application's infrastructure whenever a
-cloud STT/TTS provider is configured (gTTS sends text to Google; `STT_PROVIDER=openai`
-sends audio to the configured endpoint; `STT_PROVIDER=google` sends audio to the Gemini
-API). The mock providers are fully local for development. No audio is retained
-server-side in either case.
+cloud STT provider is configured (`STT_PROVIDER=openai` sends audio to the configured
+endpoint; `STT_PROVIDER=google` sends audio to the Gemini API). Both default TTS providers
+are fully local: `mock` produces fake bytes and `coqui` runs a local model. No audio is
+retained server-side in any case.
 
 ---
 
@@ -624,8 +655,12 @@ environment variable name is the upper-cased field name (pydantic-settings):
 | `STT_MODEL`               | `whisper-1`                                        | STT model name (e.g. `gemini-3.1-flash-lite` for `google`) |
 | `STT_BASE_URL`            | `https://api.openai.com/v1`                        | OpenAI-compatible transcriptions URL     |
 | `STT_API_KEY`             | ``                                                 | OpenAI-compatible STT key (not stored anywhere) |
-| `TTS_PROVIDER`            | `gtts`                                             | `gtts` \| `mock` (see Audio Modalities)  |
-| `TTS_LANGUAGE`            | `en`                                               | Default synthesis language (ISO 639-1)   |
+| `TTS_PROVIDER`            | `coqui`                                            | `coqui` \| `mock` (see Audio Modalities) |
+| `TTS_MODEL`               | `tts_models/en/vits/vits`                          | Coqui model-zoo name (`TTS_PROVIDER=coqui`) |
+| `TTS_LANGUAGE`            | `en`                                               | Default synthesis language (used by multilingual models) |
+| `TTS_DEVICE`              | `cpu`                                              | `cpu` \| `cuda` \| `auto`                |
+| `TTS_OUTPUT_FORMAT`       | `wav`                                              | Only `wav` is supported today            |
+| `TTS_SPEAKER`             | ``                                                 | Optional speaker id (multi-speaker models) |
 | `AUDIO_MAX_UPLOAD_BYTES`  | `10485760` (10 MB)                                 | STT upload size limit                    |
 | `VECTOR_STORE_PROVIDER`   | `pgvector`                                         | `pgvector` \| `mock` \| `milvus` (see Vector Store) |
 | `MILVUS_URI`              | `http://localhost:19530`                           | Milvus endpoint (when provider = milvus) |
@@ -698,7 +733,7 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
   across SDK versions without fragile imports of library exception classes (langchain-core
   1.5 removed/relocated several exceptions; the retry layer is immune to that).
 - **Providers own their SDKs; business logic owns nothing**: the only modules that import
-  third-party SDKs (langchain in `app/llm/manager.py`, gTTS, pymilvus when
+  third-party SDKs (langchain in `app/llm/manager.py`, Coqui TTS, pymilvus when
   installed) are the provider implementations. Everything else goes through the
   factory-selected interfaces (`LLMManager`/`LLMGateway`, `EmbeddingProvider`,
   `VectorStore`, `STTProvider`, `TTSProvider`) and the shared `ProviderError`
@@ -706,8 +741,9 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
 - **Sensitive memories are never used in RAG context**, only stored metadata.
 - **Voice as a modality**: STT and TTS are pure input/output wrappers around the existing
   conversation pipeline (`app/audio/`); the conversation layer never sees provider types.
-  The gTTS provider offloads its synchronous call via `asyncio.to_thread` and writes into
-  `BytesIO`, so synthesis neither blocks the event loop nor touches disk.
+  The Coqui provider offloads model load/inference via `asyncio.to_thread`, serializes
+  concurrent synthesis behind an `asyncio.Lock`, and encodes into `BytesIO`, so synthesis
+  neither blocks the event loop nor touches disk.
 
 ---
 
@@ -724,8 +760,10 @@ Provider secrets live in the same `.env`: `LLM_API_KEY`, `ANTHROPIC_BASE_URL`,
   maintenance step.
 - Temporary-memory expiry is a background job (up to 600s granularity), not an exact
   time-based trigger.
-- Audio: `STT_PROVIDER=openai` requires `STT_API_KEY`; gTTS needs internet access to Google
-  Translate; `mock` providers are fully offline. No streaming recognition, VAD,
+- Audio: `STT_PROVIDER=openai` requires `STT_API_KEY`; `STT_PROVIDER=google` requires
+  `GOOGLE_API_KEY` and sends uploads to Gemini; `coqui` TTS needs the `coqui` extra
+  installed plus a one-time model download, and CPU inference can take seconds per
+  sentence; `mock` providers are fully offline. No streaming recognition, VAD,
   barge-in, or diarization — deliberately out of scope for the POC.
 
 ---
@@ -818,11 +856,13 @@ Design notes:
   pruning), memory CRUD/versioning/expiry, context assembly, demo bootstrap, providers
   (LLM manager/gateway parsing via a fake model, vector stores incl. a Milvus
   missing-dependency path and a mock-store swap end-to-end), and the retry machinery.
-- **Audio tests** never touch external speech APIs: the gTTS call is monkeypatched inside
-  the provider test, the OpenAI STT provider is exercised against `httpx.MockTransport`,
-  and the API tests run against the offline `mock` providers. `test_audio_flow.py` proves
-  the architecture end-to-end: fake audio -> mocked STT -> existing conversation pipeline
-  (echo LLM) -> mocked TTS -> audio bytes.
+- **Audio tests** never touch external speech APIs: the Coqui model is replaced by a fake
+  `TTS.api` module injected into `sys.modules` inside the provider test (no download, no
+  install; a real-model integration test lives under the `integration` marker), the OpenAI
+  STT provider is exercised against `httpx.MockTransport`, and the API tests run against
+  the offline `mock` providers. `test_audio_flow.py` proves the architecture end-to-end:
+  fake audio -> mocked STT -> existing conversation pipeline (echo LLM) -> mocked TTS ->
+  audio bytes.
 
 ---
 
@@ -837,7 +877,8 @@ Design notes:
 | JWT warning at startup                         | Set a strong `JWT_SECRET` (e.g. `python -c "import secrets; print(secrets.token_urlsafe(48))"`) |
 | 429s during tests                              | Tests already raise limits; for manual testing raise `RATE_LIMIT_PER_MINUTE` |
 | Memory search returns nothing                  | Verify embeddings: retrieve memories via API, check `memory_embeddings` rows; raise similarity threshold only if needed |
-| TTS returns 502 in dev but works in tests      | gTTS needs outbound internet (Google Translate); or switch to `TTS_PROVIDER=mock` |
+| TTS returns 502 in dev but works in tests      | Coqui needs the `coqui` extra (`pip install ".[coqui]"`) and a one-time `TTS_MODEL` download; first request includes load time. Or switch to `TTS_PROVIDER=mock` |
+| TTS 502 "model could not be loaded"            | Bad `TTS_MODEL` name or failed download — verify the model-zoo name and internet on first run |
 | STT returns 502                                | Set `STT_API_KEY` and `STT_BASE_URL` (OpenAI-compatible) — or for `STT_PROVIDER=google` set `GOOGLE_API_KEY` and an audio-capable `STT_MODEL`; 401 = rejected credentials |
 | STT 404 from Google                            | `STT_MODEL` not found or not audio-capable — pick a Gemini audio model (e.g. `gemini-3.1-flash-lite`) |
 

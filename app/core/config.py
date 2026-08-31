@@ -76,9 +76,55 @@ class Settings(BaseSettings):
     stt_api_key: str = ""
 
     # Audio: text-to-speech providers
-    # tts_provider: mock (offline stub) | gtts (Google Translate TTS)
-    tts_provider: str = "gtts"
+    # tts_provider: mock (offline stub) | coqui (local Coqui neural TTS) | 11labs (ElevenLabs TTS)
+    tts_provider: str = "coqui"
+    # Coqui model from the model zoo; switching models needs no code change.
+    # XTTS-v2 supports voice cloning via reference audio.
+    tts_model: str = "tts_models/multilingual/multi-dataset/xtts_v2"
     tts_language: str = "en"
+    # cpu | cuda | auto ("auto" uses CUDA when torch reports it, else cpu)
+    tts_device: str = "cpu"
+    # The coqui provider currently produces 16-bit PCM wav only (validated).
+    tts_output_format: str = "wav"
+    # Optional speaker id, only used by multi-speaker models.
+    tts_speaker: str | None = None
+    # Maximum accepted voice reference audio size in bytes (TTS endpoint).
+    tts_reference_max_bytes: int = 10 * 1024 * 1024
+
+    # ElevenLabs TTS
+    # ElevenLabs API key (required when TTS_PROVIDER=11labs)
+    elevenlabs_api_key: str | None = None
+    # ElevenLabs voice ID to use for synthesis
+    elevenlabs_voice_id: str | None = None
+    # ElevenLabs model ID (e.g., eleven_multilingual_v2, eleven_turbo_v2_5)
+    elevenlabs_model_id: str = "eleven_multilingual_v2"
+    # ElevenLabs output format (e.g., mp3_44100_128, pcm_44100)
+    elevenlabs_output_format: str = "mp3_44100_128"
+
+    # Kyutai Pocket TTS
+    # `kyutai_model` is a Pocket TTS *language* name (e.g. "english",
+    # "french_24l", "german", "spanish_24l", "portuguese", "italian") or a
+    # path/URL to a YAML config — not a Hugging Face repo id.
+    kyutai_model: str = "english"
+    # Kyutai voice to use: a predefined voice name (e.g. "alba", "cosette",
+    # "marius", "anna", ...) or the stem of a WAV file placed in
+    # `kyutai_voice_ref_dir` for voice cloning.
+    kyutai_voice: str = "alba"
+    # cpu | cuda | auto ("auto" uses CUDA when torch reports it, else cpu)
+    kyutai_device: str = "cpu"
+    # Directory holding reusable voice-clone reference audio files (one file per
+    # voice). Each file's stem becomes a selectable voice name (e.g. "amy" for
+    # `data/voice_references/amy.wav`). Files are resolved at request time so
+    # adding/removing a file takes effect without restarting the server.
+    kyutai_voice_ref_dir: str = "data/voice_references"
+
+    # HuggingFace access token. Required for Kyutai voice *cloning*: the
+    # cloning-encoder weights live behind a gated repo
+    # (https://huggingface.co/kyutai/pocket-tts — accept terms, then create a
+    # read token at https://huggingface.co/settings/tokens and set it here).
+    # Predefined voices work without it; clones fail if it is missing.
+    # Pocket TTS / huggingface_hub read `HF_TOKEN` from the environment.
+    hf_token: str = ""
 
     # Maximum accepted audio upload size in bytes (STT endpoint).
     audio_max_upload_bytes: int = 10 * 1024 * 1024

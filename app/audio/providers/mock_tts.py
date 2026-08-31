@@ -17,6 +17,8 @@ class MockTTSProvider(TTSProvider):
         text: str,
         *,
         language: str | None = None,
+        voice: str | None = None,
+        voice_reference: bytes | None = None,
     ) -> TTSResult:
         return TTSResult(
             audio=MOCK_AUDIO_PREFIX + text.encode("utf-8"),

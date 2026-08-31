@@ -8,6 +8,7 @@ are rejected before they can reach a provider.
 from app.audio.exceptions import (
     AudioTooLargeError,
     EmptyAudioError,
+    InvalidVoiceReferenceError,
     UnsupportedAudioFormatError,
 )
 from app.core.config import Settings, get_settings
@@ -76,4 +77,39 @@ def validate_audio_upload(
 
     raise UnsupportedAudioFormatError(
         f"Unsupported audio format: {declared or 'unknown'}"
+    )
+
+
+def validate_voice_reference(
+    data: bytes,
+    *,
+    content_type: str | None,
+    settings: Settings | None = None,
+) -> str:
+    """Validate reference audio bytes for voice cloning.
+
+    Reuses the same format sniffing and size limits as regular audio uploads.
+    Raises EmptyAudioError / AudioTooLargeError / InvalidVoiceReferenceError.
+    """
+    settings = settings or get_settings()
+    limit = getattr(settings, "tts_reference_max_bytes", None) or settings.audio_max_upload_bytes
+
+    if not data:
+        raise EmptyAudioError("Voice reference audio is empty")
+
+    if len(data) > limit:
+        raise InvalidVoiceReferenceError(
+            f"Voice reference audio exceeds the {limit} byte size limit"
+        )
+
+    sniffed = sniff_audio_content_type(data)
+    if sniffed is not None:
+        return sniffed
+
+    declared = (content_type or "").split(";", 1)[0].strip().lower()
+    if declared in SUPPORTED_AUDIO_CONTENT_TYPES:
+        return declared
+
+    raise InvalidVoiceReferenceError(
+        f"Unsupported voice reference format: {declared or 'unknown'}"
     )

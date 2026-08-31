@@ -27,6 +27,11 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/aifriend
+    volumes:
+      # Persist downloaded HF model/cloning weights and uploaded voice-clone
+      # references so they survive container recreates.
+      - hf_cache:/root/.cache/huggingface
+      - voice_refs:/app/data/voice_references
     ports:
       - "8010:8000"
     depends_on:
@@ -61,3 +66,5 @@ services:
 
 volumes:
   aifriend_pgdata:
+  hf_cache:
+  voice_refs:

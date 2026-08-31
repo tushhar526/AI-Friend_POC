@@ -123,6 +123,11 @@ class DemoStartResponse(BaseModel):
 class SynthesizeRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     language: str | None = Field(default=None, min_length=2, max_length=20)
+    voice: str | None = Field(default=None, min_length=1, max_length=100)
+    # Optional voice_id for stored voice references (future enhancement).
+    # For direct reference audio upload, use multipart/form-data with
+    # "voice_reference" file field instead of JSON.
+    voice_id: str | None = None
 
 
 class TranscribeResponse(BaseModel):
@@ -130,3 +135,18 @@ class TranscribeResponse(BaseModel):
     language: str | None = None
     duration: float | None = None
     confidence: float | None = None
+
+
+class VoiceOut(BaseModel):
+    id: str
+    name: str
+    type: str
+    ref_file: str | None = None
+
+
+class VoicesResponse(BaseModel):
+    voices: list[VoiceOut]
+
+
+class VoiceUploadResponse(BaseModel):
+    voice: VoiceOut

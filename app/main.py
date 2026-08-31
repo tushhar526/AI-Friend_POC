@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -18,11 +19,18 @@ logger = logging.getLogger("app")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+    # Make the configured HF token visible to huggingface_hub (used by
+    # Pocket TTS voice cloning). huggingface_hub reads the `HF_TOKEN` env
+    # var; in Docker compose it is already exported via env_file, this covers
+    # local/dev runs from .env too.
+    settings = get_settings()
+    if settings.hf_token and not os.environ.get("HF_TOKEN"):
+        os.environ["HF_TOKEN"] = settings.hf_token
     worker = get_worker()
-    if get_settings().worker_enabled:
+    if settings.worker_enabled:
         await worker.start()
     yield
-    if get_settings().worker_enabled:
+    if settings.worker_enabled:
         await worker.stop()
 
 

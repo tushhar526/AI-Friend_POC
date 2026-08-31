@@ -22,7 +22,13 @@ dependencies = [
     "langchain-openai>=1.5",
     "langchain-anthropic>=1.5",
     "langchain-ollama>=0.2",
-    "gTTS>=2.5",
+    "transformers>=4.48,<4.49",  # coqui-tts 0.27.x compat (4.49+ breaks XTTS)
+    "torch>=2.5",
+    "torchaudio>=2.5",
+    "torchcodec>=0.1",       # PyTorch 2.9+ audio IO
+    "coqui-tts>=0.24",
+    "pocket-tts>=0.1",       # Kyutai Pocket TTS
+    "elevenlabs>=1.0",       # ElevenLabs TTS provider
     "python-multipart>=0.0.9",
 ]
 
@@ -38,6 +44,13 @@ voice = [
 milvus = [
     "pymilvus>=2.4",
 ]
+# Kyutai Pocket TTS - local neural TTS (requires PyTorch)
+# The app runs fine without it — use TTS_PROVIDER=mock or TTS_PROVIDER=coqui
+# or install this extra when Kyutai is the configured provider:
+#   pip install ".[kyutai]"   /   uv sync --extra kyutai
+kyutai = [
+    "pocket-tts>=0.1",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -49,3 +62,9 @@ include = ["app*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Integration tests (real models/external services) are excluded from the
+# default fast suite; run them explicitly with `pytest -m integration`.
+addopts = "-m 'not integration'"
+markers = [
+    "integration: needs real external services/models (large downloads); excluded from the default suite",
+]
